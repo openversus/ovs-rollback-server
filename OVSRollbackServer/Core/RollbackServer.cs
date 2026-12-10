@@ -138,6 +138,206 @@ namespace OVS.Rollback.Core
         /// </summary>
         public bool FetchUnloadedConfigs { get; set; } = true;
 
+        /// <summary>
+        /// Where each recipient's InputRecord is written (every slot, frame and input word it was sent, first time only);
+        /// null or empty: off. The P2P node sets it from Node.InputRecordDirectory.
+        /// </summary>
+        public string? InputRecordDirectory
+        {
+            get => _inputRecordDirectory;
+            set => _inputRecordDirectory = string.IsNullOrEmpty(value) ? null : value;
+        }
+        private string? _inputRecordDirectory;
+
+        // ═══════════════════════════════════════════
+        //  Mesh mode: the engine serves one local game; the other slots are fed from outside
+        // ═══════════════════════════════════════════
+
+        /// <summary>A mesh match's options: the local game's slot (8888 or above: a spectator) and its hold.</summary>
+        public sealed record MeshMatchOptions(ushort LocalIndex, int HoldFrames, float HoldMaxRift);
+
+        // Mesh states of matches not created yet, by match id: ConfigureMesh fills it, match creation takes from it. The
+        // same object then hangs on the match, so StartMesh and the Set* calls made before the game connects carry over.
+        private readonly ConcurrentDictionary<string, MeshMatchState> _meshPending = new();
+
+        /// <summary>Own-slot inputs as stored (matchId, slot, first frame, words); from the receive thread or the tick thread.</summary>
+        public event Action<string, int, uint, uint[]>? MeshLocalInputs;
+        /// <summary>The local game's ReadyToStartMatch (a spectator: on its connection).</summary>
+        public event Action<string, bool>? MeshLocalReady;
+        /// <summary>The local game's first MatchResult: its winning team.</summary>
+        public event Action<string, int>? MeshLocalResult;
+        /// <summary>The local game is gone (the all-disconnected cleanup, which in mesh mode posts nothing).</summary>
+        public event Action<string>? MeshLocalGone;
+
+        /// <summary>
+        /// Puts <paramref name="matchId"/> in mesh mode. Called before the game's NewConnection, it is applied when the
+        /// match is created; on a match that exists it applies at once (its options replaced if it already is one).
+        /// </summary>
+        public void ConfigureMesh(string matchId, MeshMatchOptions options)
+        {
+            if (_matches.TryGetValue(matchId, out var existing))
+            {
+                var attached = existing.AttachMesh(new MeshMatchState(options));
+                attached.Options = options;
+                MeshAttachedLate(existing, attached);
+                return;
+            }
+            _ = _meshPending.AddOrUpdate(matchId,
+                _ => new MeshMatchState(options),
+                (_, s) => { s.Options = options; return s; });
+            // The match may have been published between the first look and the store: creation takes from the pending
+            // map only after it publishes, so one of the two sides sees the other.
+            if (_matches.TryGetValue(matchId, out var created) && _meshPending.TryRemove(matchId, out var taken))
+            {
+                var attached = created.AttachMesh(taken);
+                attached.Options = taken.Options;
+                MeshAttachedLate(created, attached);
+            }
+        }
+
+        public bool HasMatch(string matchId) => _matches.ContainsKey(matchId);
+
+        /// <summary>The mesh state of <paramref name="matchId"/>, pending or on its match; null for anything else.</summary>
+        private MeshMatchState? MeshStateFor(string matchId)
+        {
+            // Pending first: creation publishes the match before it takes the pending state, so a miss here means the
+            // match (if any) is already published.
+            if (_meshPending.TryGetValue(matchId, out var pending)) return pending;
+            return _matches.TryGetValue(matchId, out var match) ? match.Mesh : null;
+        }
+
+        /// <summary>
+        /// Starts a mesh match's tick loop on <paramref name="epochTimestamp"/> (Stopwatch ticks of frame 0): before it the
+        /// loop sends nothing, StartGame included. On a match whose game has not connected yet, the loop starts when it does.
+        /// </summary>
+        public void StartMesh(string matchId, long epochTimestamp)
+        {
+            var mesh = MeshStateFor(matchId);
+            if (mesh is null) return;
+            mesh.Epoch = epochTimestamp;
+            mesh.MarkStarted();
+            TryStartMeshTick(mesh);
+        }
+
+        /// <summary>Moves a mesh match's epoch (the tick loop re-reads it every iteration).</summary>
+        public void SetMeshEpoch(string matchId, long epochTimestamp)
+        {
+            if (MeshStateFor(matchId) is { } mesh) mesh.Epoch = epochTimestamp;
+        }
+
+        /// <summary>Hands the engine another player's frames; TryAdd per frame. The local slot and a slot out of range are ignored.</summary>
+        public void DeliverMeshInputs(string matchId, int slot, uint start, ReadOnlySpan<uint> words)
+        {
+            if (!_matches.TryGetValue(matchId, out var match) || match.Mesh is not { } mesh) return;
+            if (slot < 0 || slot >= match.Inputs.Count || slot == mesh.Options.LocalIndex) return;
+            var inputMap = match.Inputs[slot];
+            for (int i = 0; i < words.Length; i++)
+            {
+                inputMap.TryAdd(start + (uint)i, words[i]);
+            }
+        }
+
+        /// <summary>The frame the local game is held near; uint.MaxValue: none.</summary>
+        public void SetMeshHoldFrontier(string matchId, uint frame)
+        {
+            if (MeshStateFor(matchId) is { } mesh) mesh.HoldFrontier = frame;
+        }
+
+        /// <summary>The ping the local game is told under RiftCalculation.HostPingParity; -1: none (its own measured ping).</summary>
+        public void SetMeshToldPing(string matchId, short ping)
+        {
+            if (MeshStateFor(matchId) is { } mesh) mesh.ToldPing = ping;
+        }
+
+        /// <summary>How long the hold has been at its cap (HoldMaxRift), in seconds; 0 when it is not.</summary>
+        public double MeshFullStopSeconds(string matchId)
+            => MeshStateFor(matchId) is { } mesh ? mesh.FullStopSeconds(Stopwatch.GetTimestamp()) : 0.0;
+
+        /// <summary>The largest gap (game frame minus frontier) since the last call; 0: none.</summary>
+        public uint MeshLargestGap(string matchId)
+            => MeshStateFor(matchId) is { } mesh ? mesh.TakeLargestGap() : 0u;
+
+        /// <summary>
+        /// Starts the tick loop of a mesh match once both StartMesh was called and the local game has connected. Each side
+        /// writes its flag with a full fence before reading the other's, so whichever comes second starts it.
+        /// </summary>
+        private void TryStartMeshTick(MeshMatchState mesh)
+        {
+            if (mesh.Started && mesh.LocalConnected && mesh.Match is { } match && !match.IsTickRunning)
+            {
+                _logger.LogInformation("Mesh match {MatchId}: starting the tick loop on its epoch", match.MatchId);
+                StartTickLoop(match);
+            }
+        }
+
+        /// <summary>
+        /// The local game of a mesh match has connected: its ping phase starts, a spectator is reported ready (it is
+        /// ready from its connection), and the tick loop starts if StartMesh came first. Every step is idempotent.
+        /// </summary>
+        private void MeshLocalConnected(MatchState match, MeshMatchState mesh, PlayerInfo local)
+        {
+            StartPingPhase(match);
+            if (local.IsSpectator) RaiseMeshLocalReady(match.MatchId, true);
+            mesh.MarkLocalConnected();
+            TryStartMeshTick(mesh);
+        }
+
+        /// <summary>
+        /// ConfigureMesh attached <paramref name="mesh"/> to a match that already exists: if its local game is already
+        /// registered, it is treated as connecting now.
+        /// </summary>
+        private void MeshAttachedLate(MatchState match, MeshMatchState mesh)
+        {
+            foreach (var kvp in match.Players)
+            {
+                if (IsMeshLocal(mesh, kvp.Value))
+                {
+                    MeshLocalConnected(match, mesh, kvp.Value);
+                    return;
+                }
+            }
+        }
+
+        /// <summary>Whether <paramref name="player"/> is the mesh match's local game.</summary>
+        private static bool IsMeshLocal(MeshMatchState mesh, PlayerInfo player)
+            => mesh.LocalIsSpectator ? player.IsSpectator : !player.IsSpectator && player.PlayerIndex == mesh.Options.LocalIndex;
+
+        private void RaiseMeshLocalInputs(string matchId, int slot, uint start, uint[] words)
+        {
+            try { MeshLocalInputs?.Invoke(matchId, slot, start, words); }
+            catch (Exception ex) { _logger.LogError(ex, "MeshLocalInputs handler failed for match {MatchId}", matchId); }
+        }
+
+        private void RaiseMeshLocalReady(string matchId, bool ready)
+        {
+            try { MeshLocalReady?.Invoke(matchId, ready); }
+            catch (Exception ex) { _logger.LogError(ex, "MeshLocalReady handler failed for match {MatchId}", matchId); }
+        }
+
+        /// <summary>
+        /// Raises MeshLocalInputs for the own-slot frames the tick's prediction stored, one call per run of consecutive
+        /// frames, with the words read back from the map.
+        /// </summary>
+        private void RaiseMeshPredictions(MatchState match, MeshMatchState mesh)
+        {
+            var frames = mesh.PredictedFrames;
+            if (frames.Count == 0) return;
+            int slot = mesh.Options.LocalIndex;
+            var inputMap = match.Inputs[slot];
+            int i = 0;
+            while (i < frames.Count)
+            {
+                int j = i + 1;
+                while (j < frames.Count && frames[j] == frames[j - 1] + 1) j++;
+                var words = new uint[j - i];
+                for (int k = 0; k < words.Length; k++)
+                    inputMap.TryGetValue(frames[i + k], out words[k]);
+                RaiseMeshLocalInputs(match.MatchId, slot, frames[i], words);
+                i = j;
+            }
+            frames.Clear();
+        }
+
         public void Start()
         {
             if (_running)
@@ -627,7 +827,23 @@ namespace OVS.Rollback.Core
                     {
                         match.Inputs.Add(new ConcurrentDictionary<uint, uint>());
                     }
+                    // Mesh mode: hung on the match before it is published, so nothing finds the match without it; taken
+                    // from the pending map only after, so a ConfigureMesh racing the creation (it stores first and looks
+                    // for the match second) is not lost.
+                    if (_meshPending.TryGetValue(matchData.MatchId, out var earlyMesh))
+                    {
+                        match.AttachMesh(earlyMesh);
+                    }
                     _matches[matchData.MatchId] = match;
+                    if (_meshPending.TryRemove(matchData.MatchId, out var pendingMesh))
+                    {
+                        match.AttachMesh(pendingMesh).Options = pendingMesh.Options;
+                    }
+                    if (match.Mesh is { } createdMesh)
+                    {
+                        _logger?.LogInformation("Match {MatchId} is a mesh match; local game at index {LocalIndex}",
+                            matchData.MatchId, createdMesh.Options.LocalIndex);
+                    }
                     ServerMetrics.MatchesStarted.Add(1);
 
                     _ = Events.SendConfigReceivedEvent(this, StatusEventArgs.CreateNew(
@@ -770,6 +986,22 @@ namespace OVS.Rollback.Core
             // count, otherwise the ready check waits forever.
             // >= instead of == so a late retransmit can't silently miss the
             // threshold; TryStartPingPhase guarantees exactly one start.
+            // Mesh mode: the local game is the only connection there will ever be, so its arrival starts the ping
+            // phase; a spectator is ready from its connection, so the caller learns that here; and the tick loop starts
+            // if StartMesh came first (a spectator whose game connects after the start).
+            if (match.Mesh is { } mesh)
+            {
+                if (IsMeshLocal(mesh, newPlayer))
+                {
+                    MeshLocalConnected(match, mesh, newPlayer);
+                }
+                else
+                {
+                    _logger.LogWarning("Mesh match {MatchId}: a connection at index {Index} is not the local game ({LocalIndex})",
+                        match.MatchId, newPlayer.PlayerIndex, mesh.Options.LocalIndex);
+                }
+            }
+            else
             if (match.ActualPlayers >= match.MaxPlayers - match.NumSpectators - match.NumBots)
             {
                 StartPingPhase(match);
@@ -980,6 +1212,12 @@ namespace OVS.Rollback.Core
                 player.ReportedWinningTeam = payload.WinningTeamIndex;
             }
 
+            if (match.Mesh is not null)
+            {
+                try { MeshLocalResult?.Invoke(match.MatchId, payload.WinningTeamIndex); }
+                catch (Exception ex) { _logger.LogError(ex, "MeshLocalResult handler failed for match {MatchId}", match.MatchId); }
+            }
+
             _logger.LogInformation(
                 "MatchResult: player {PlayerIndex} (name: {PlayerName}) reports winning team {Team} in match {MatchId}",
                 player.PlayerIndex, player.PlayerName, payload.WinningTeamIndex, match.MatchId);
@@ -1075,6 +1313,19 @@ namespace OVS.Rollback.Core
                 player.Ready = true; // Spectators are always ready
             }
 
+            // Mesh mode: the start is the mesh's (StartMesh on the coordinator's epoch), so this tells the caller and starts
+            // nothing. A game that is ready after the match has started (a late spectator) is sent StartGame here, as the
+            // relay's broadcast does; before the epoch the tick's own StartGame loop is the only sender.
+            if (match.Mesh is { } readyMesh)
+            {
+                RaiseMeshLocalReady(match.MatchId, player.Ready);
+                if (MeshHold.StartGameOnReady(readyMesh.Started, match.IsTickRunning, Stopwatch.GetTimestamp(), readyMesh.Epoch))
+                {
+                    SendServerMessage(match, player, ServerMessageType.StartGame, null);
+                }
+                return;
+            }
+
             // ← CHANGED: loop instead of .All() LINQ
             bool allReady = true;
             foreach (var kvp in match.Players)
@@ -1152,6 +1403,32 @@ namespace OVS.Rollback.Core
                 return;
             }
             var histMap = match.Inputs[playerIdx];
+            // Mesh mode, the local game's slot: the same TryAdd loop, and the frames it newly stored, from the first to
+            // the payload's last, go out through MeshLocalInputs as stored (read back: a prediction may hold one).
+            if (match.Mesh is { } mesh && !mesh.LocalIsSpectator && playerIdx == mesh.Options.LocalIndex)
+            {
+                uint? firstNew = null;
+                uint lastFrame = 0;
+                for (byte i = 0; i < payload.NumFrames && i < payload.InputPerFrame.Count; i++)
+                {
+                    uint f = payload.StartFrame + i;
+                    if (histMap.TryAdd(f, payload.InputPerFrame[i]) && firstNew is null) firstNew = f;
+                    lastFrame = f;
+                }
+                // Mesh frames start at 1: the game's frame 0 never goes out.
+                uint from = firstNew is { } first ? Math.Max(first, 1u) : 0u;
+                if (firstNew is not null && from <= lastFrame)
+                {
+                    var words = new uint[lastFrame - from + 1];
+                    int n = 0;
+                    while (n < words.Length && histMap.TryGetValue(from + (uint)n, out words[n])) n++;
+                    if (n > 0)
+                    {
+                        RaiseMeshLocalInputs(match.MatchId, playerIdx, from, n == words.Length ? words : words[..n]);
+                    }
+                }
+            }
+            else
             for (byte i = 0; i < payload.NumFrames && i < payload.InputPerFrame.Count; i++)
             {
                 uint f = payload.StartFrame + i;
@@ -1661,6 +1938,15 @@ namespace OVS.Rollback.Core
                 // ── Tick (fully synchronous — zero async overhead) ──
 
                 long tickStart = Stopwatch.GetTimestamp();
+                // Mesh mode: the frame counts from the mesh's epoch (re-read every iteration: it is moved while the match
+                // runs), 0 before it, and before it the tick sends nothing at all, StartGame included.
+                if (match.Mesh is { } tickMesh)
+                {
+                    long epoch = tickMesh.Epoch;
+                    match.CurrentFrame = tickStart < epoch ? 0u : (uint)((tickStart - epoch) / targetIntervalTicks);
+                    if (tickStart >= epoch) Tick(match);
+                }
+                else
                 Tick(match);
 
                 // Sample histogram based on config
@@ -1680,6 +1966,14 @@ namespace OVS.Rollback.Core
 
                 if (allDisconnected && match.Players.Count > 0)
                 {
+                    // Mesh mode: the coordinator posts the end of the match, not this engine; the caller learns its
+                    // game is gone, and the cleanup is the same.
+                    if (match.Mesh is not null)
+                    {
+                        try { MeshLocalGone?.Invoke(match.MatchId); }
+                        catch (Exception ex) { _logger.LogError(ex, "MeshLocalGone handler failed for match {MatchId}", match.MatchId); }
+                    }
+                    else
                     _ = _httpHelper.SendEndMatchAsync(match.MatchId, match.Key);
                     match.StopTick();
 
@@ -1719,6 +2013,8 @@ namespace OVS.Rollback.Core
 
                 long now = Stopwatch.GetTimestamp();
                 long elapsed = now - startTime;
+                // Mesh mode sets the frame from its epoch before each tick instead.
+                if (match.Mesh is null)
                 match.CurrentFrame = (uint)(elapsed / targetIntervalTicks);
 
                 // ── Schedule ──
@@ -1786,6 +2082,9 @@ namespace OVS.Rollback.Core
                         );
                 }
             }
+
+            // However the loop ended (every player gone, or the server stopping): close the input records.
+            match.CloseInputRecords();
         }
 
         // ═══════════════════════════════════════════
@@ -1831,8 +2130,18 @@ namespace OVS.Rollback.Core
                 parityPing = PingParity.Told(slowest, sum, count, riftSettings, match.TickIntervalMs);
             }
             bool parityForEveryone = riftSettings.HostPingParity && riftSettings.PingParityEveryone;
+            // Mesh mode: no remote player is connected here (the sum above is empty); the local game is told the mesh's
+            // one ping (SetMeshToldPing) under HostPingParity when one is set, else its own measured ping.
+            var mesh = match.Mesh;
+            if (mesh is not null)
+            {
+                short told = mesh.ToldPing;
+                parityPing = riftSettings.HostPingParity && told >= 0 ? told : (short)-1;
+                parityForEveryone = true;
+            }
             // Once a second of match time: the PlayerInputs each player never acknowledged become their packet loss.
             bool closeLossSecond = serverFrame % Math.Max(1u, (uint)MathF.Round(1000f / match.TickIntervalMs)) == 0;
+            if (closeLossSecond) match.FlushInputRecords();
 
             // ── Rift + disconnect check ──
             for (int p = 0; p < ws.PlayerCount; p++)
@@ -1962,8 +2271,106 @@ namespace OVS.Rollback.Core
                     reportedRift = recipient.ReportedRift;  // clamped, and after the algorithm's report step
                 }
 
+                // Mesh mode: the hold. A player's game more than HoldFrames past the frontier is told at least the excess,
+                // up to HoldMaxRift. Only the value sent changes; the rift algorithm's own state does not. A spectator's
+                // game is not held (it paces itself).
+                if (mesh is not null && !recipient.IsSpectator && !mesh.LocalIsSpectator)
+                {
+                    var options = mesh.Options;
+                    uint frontier = mesh.HoldFrontier;
+                    reportedRift = MeshHold.Apply(reportedRift, lastClientFrame, frontier, options.HoldFrames, options.HoldMaxRift);
+                    mesh.ObserveGap(MeshHold.Gap(lastClientFrame, frontier));
+                    mesh.ObserveFullStop(
+                        MeshHold.HoldRift(lastClientFrame, frontier, options.HoldFrames) >= options.HoldMaxRift,
+                        Stopwatch.GetTimestamp());
+                }
+
                 ushort numPredictedOverrides = 0;
 
+                // Mesh mode: every team slot but the bots', not every connected player (the local game is the only one).
+                // The local game's own slot keeps the three branches below; another player's slot is sent when its next
+                // frame is held and otherwise resends the last acked frame, never predicted (MeshHold.For).
+                if (mesh is not null)
+                {
+                    int ownSlot = mesh.LocalIsSpectator ? -1 : mesh.Options.LocalIndex;
+                    for (int idx = 0; idx < match.TeamSlotCount; idx++)
+                    {
+                        if (match.BotIndices.Contains(idx)) continue;
+                        if (idx >= match.Inputs.Count || idx >= ws.AckedFrames.Length) continue;
+                        var inputMap = match.Inputs[idx];
+
+                        uint lastAck = ws.AckedFrames[idx];
+                        uint nextFrame = lastAck + 1;
+                        recipient.MissedInputs.TryGetValue((uint)idx, out uint missedCount);
+                        bool hasNext = inputMap.TryGetValue(nextFrame, out uint firstInput);
+
+                        switch (MeshHold.For(idx == ownSlot, hasNext, missedCount, gameConfig.MissToleranceFrames))
+                        {
+                            case MeshHold.SlotAction.Send:
+                            {
+                                ws.Payload.StartFrame[idx] = nextFrame;
+                                ws.Payload.InputPerFrame[idx].Add(firstInput);
+                                ws.Payload.NumFrames[idx] = 1;
+                                byte sentCount = 1;
+                                uint f = nextFrame + 1;
+                                while (sentCount < MaxInputsPerFrame
+                                    && inputMap.TryGetValue(f, out uint val))
+                                {
+                                    ws.Payload.InputPerFrame[idx].Add(val);
+                                    ws.Payload.NumFrames[idx]++;
+                                    f++;
+                                    sentCount++;
+                                }
+                                recipient.MissedInputs[(uint)idx] = 0;
+                                break;
+                            }
+                            case MeshHold.SlotAction.Resend:
+                            {
+                                ws.Payload.StartFrame[idx] = lastAck;
+                                // Saturating: another player's slot can wait here for the whole match.
+                                if (missedCount < uint.MaxValue) recipient.MissedInputs[(uint)idx] = missedCount + 1;
+                                inputMap.TryGetValue(lastAck, out uint lastVal);
+                                ws.Payload.InputPerFrame[idx].Add(lastVal);
+                                ws.Payload.NumFrames[idx] = 1;
+                                ServerMetrics.InputMisses.Add(1);
+                                break;
+                            }
+                            default:   // Predict: the own slot only, as in the relay (see the TryAdd note below)
+                            {
+                                ws.Payload.StartFrame[idx] = nextFrame;
+                                uint predictedCount = 0;
+                                uint f = nextFrame;
+                                inputMap.TryGetValue(lastAck, out uint lastKnownInput);
+
+                                while (f < simulationHorizon && predictedCount < MaxInputsPerFrame)
+                                {
+                                    uint framesMissed = f - lastAck;
+                                    uint predicted = InputPredictor.Predict(lastKnownInput, framesMissed, gameConfig.PredictionGraceFrames);
+
+                                    uint emitted;
+                                    if (inputMap.TryAdd(f, predicted))
+                                    {
+                                        emitted = predicted;
+                                        mesh.PredictedFrames.Add(f);   // stored: the mesh hears it after the loop
+                                    }
+                                    else
+                                    {
+                                        inputMap.TryGetValue(f, out emitted);
+                                    }
+
+                                    ws.Payload.InputPerFrame[idx].Add(emitted);
+                                    predictedCount++;
+                                    f++;
+                                }
+                                ws.Payload.NumFrames[idx] = (byte)predictedCount;
+                                numPredictedOverrides += (ushort)predictedCount;
+                                ServerMetrics.InputPredictions.Add(predictedCount);
+                                break;
+                            }
+                        }
+                    }
+                }
+                else
                 for (int p = 0; p < ws.PlayerCount; p++)
                 {
                     var peer = ws.PlayerSnapshot[p].Value;
@@ -2074,6 +2481,8 @@ namespace OVS.Rollback.Core
                 uint playerSequence = sequenceBase + (uint)r;
                 SendPlayerInput(match, recipient, ws, playerSequence);
             }
+
+            if (mesh is not null) RaiseMeshPredictions(match, mesh);
 
             // ── Input cleanup every N frames (no LINQ, no sort) ──
             if (match.CurrentFrame % gameConfig.InputCleanupInterval == 0)
@@ -2188,6 +2597,8 @@ namespace OVS.Rollback.Core
             // that expect the team-side count fixed by the original protocol.
             int serializedLen = MessageSerializer.SerializePlayerInputTo(
                 header, ws.Payload, match.TeamSlotCount, ws.SerializeBuffer);
+            if (_inputRecordDirectory != null)
+                (player.InputRecord ?? match.InputRecordFor(player, _inputRecordDirectory, _logger)).Sent(ws.Payload);
 
             // ── Compress into workspace buffer (output byte[] is pre-allocated) ──
             int compressedLen = CompressionHelper.CompressTo(

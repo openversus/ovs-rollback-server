@@ -98,6 +98,16 @@ public class NodeLockdownTests
     [InlineData("Networking", "DscpValue", NodeScope.Player)]
     [InlineData("Logging", "MinimumLevel", NodeScope.Player)]
     [InlineData("Server", "Port", NodeScope.Player)]
+    // The full mesh (2026-12-10): every mesh setting is the same for everyone in a match.
+    [InlineData("Node", "Mesh", NodeScope.Fairness)]
+    [InlineData("Node", "MeshMinPlayers", NodeScope.Fairness)]
+    [InlineData("Node", "MeshCarryUnpunched", NodeScope.Fairness)]
+    [InlineData("Node", "MeshNegotiationSeconds", NodeScope.Fairness)]
+    [InlineData("Node", "MeshHoldFrames", NodeScope.Fairness)]
+    [InlineData("Node", "MeshHoldMaxRift", NodeScope.Fairness)]
+    [InlineData("Node", "MeshVanishMilliseconds", NodeScope.Fairness)]
+    [InlineData("Node", "MeshHoldAbandonSeconds", NodeScope.Fairness)]
+    [InlineData("Node", "InputRecordDirectory", NodeScope.Player)]
     public void The_confirmed_list_is_what_the_attributes_say(string section, string setting, NodeScope scope)
     {
         var sectionProperty = Sections().Single(s => s.Name == section);
@@ -171,6 +181,46 @@ public class NodeLockdownTests
 
         Assert.Equal(12, live.Node.PunchTimeoutSeconds);
         Assert.Equal([new Change("Node.PunchTimeoutSeconds", ChangeKind.PlayerValueOverridden, "99", "12")], changes);
+    }
+
+    [Fact]
+    public void A_players_mesh_switches_are_not_used()
+    {
+        ServerConfiguration MeshBuiltIn()
+        {
+            var builtIn = BuiltIn();
+            builtIn.Node.Mesh = true;
+            builtIn.Node.MeshCarryUnpunched = true;
+            builtIn.Node.MeshHoldFrames = 8;
+            return builtIn;
+        }
+        ServerConfiguration PlayersOwn()
+        {
+            var live = MeshBuiltIn();
+            live.Node.Mesh = false;
+            live.Node.MeshCarryUnpunched = false;
+            live.Node.MeshHoldFrames = 99;
+            return live;
+        }
+
+        var live = PlayersOwn();
+        var changes = Apply(live, MeshBuiltIn(), null, unlocked: false);
+
+        Assert.True(live.Node.Mesh);
+        Assert.True(live.Node.MeshCarryUnpunched);
+        Assert.Equal(8, live.Node.MeshHoldFrames);
+        Assert.Equal(
+            [new Change("Node.Mesh", ChangeKind.PlayerValueOverridden, "False", "True"),
+             new Change("Node.MeshCarryUnpunched", ChangeKind.PlayerValueOverridden, "False", "True"),
+             new Change("Node.MeshHoldFrames", ChangeKind.PlayerValueOverridden, "99", "8")],
+            changes.OrderBy(c => c.Setting));
+
+        var updated = PlayersOwn();
+        Apply(updated, MeshBuiltIn(), Update("""{ "Node": { "MeshCarryUnpunched": false } }"""), unlocked: false);
+
+        Assert.False(updated.Node.MeshCarryUnpunched);
+        Assert.True(updated.Node.Mesh);
+        Assert.Equal(8, updated.Node.MeshHoldFrames);
     }
 
     [Fact]

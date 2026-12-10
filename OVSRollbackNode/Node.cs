@@ -20,7 +20,8 @@ namespace OVS.Rollback.Node
     /// </summary>
     internal sealed class Node : IAsyncDisposable
     {
-        private enum Role { Unknown, Host, Forwarder }
+        /// <summary>Mesh: this node's engine serves its own game, and the other slots come from the mesh session.</summary>
+        private enum Role { Unknown, Host, Forwarder, Mesh }
 
         private enum Phase
         {
@@ -69,7 +70,38 @@ namespace OVS.Rollback.Node
             public bool HeardFromTarget;        // forwarder: a game datagram has come back from its target
             public bool NotifyFallback;         // was the host and fell back: tell the peers on open paths
             public TimeSpan NoticesUntil, NextNotice;
+
+            // Spectators in the host design: each logged once.
+            public bool ServedWithoutSpectatorLogged, SpectatorGaveUpLogged;
+
+            // ── Mesh. Eligible: a path to every node and a MeshSession, until the verdict. ──
+            public bool Eligible;
+            /// <summary>Null when the match is not eligible, after a verdict other than Mesh (the coordinator keeps it for Host), or before a spectator's index is known.</summary>
+            public MeshSession? Mesh;
+            /// <summary>The verdict has been acted on (or the mesh was dropped): the host-design transitions run as today.</summary>
+            public bool MeshActed;
+            public bool MeshGameConnected, MeshGameReady;
+            public int MeshWinningTeam = -1;
+            public bool MeshEngineStarted;
+            public long MeshEpochMicros;
+            public short MeshToldPing = -1;
+            public uint MeshHoldFrontier = uint.MaxValue;
+            public bool MeshLeft;
+            public TimeSpan MeshLeftAt;
+            public TimeSpan? MeshFixedAt;
+            /// <summary>Out of the match, or held at a full stop too long: the game's datagrams are no longer delivered.</summary>
+            public bool MeshStopServing;
+            public TimeSpan NextHoldSample, HoldSince;
+            public bool InHold;
+            public uint HoldLargestGap;
+            /// <summary>Freeze bits as last polled, every freeze bit ever seen, and the slots whose fix has been logged.</summary>
+            public byte MeshFreezeLast, MeshFreezeSeen, MeshFixedLogged;
         }
+
+        /// <summary>An engine event of a mesh match, queued from the engine's threads and handled on the node's loop thread.</summary>
+        private sealed record MeshEngineEvent(MeshEngineEventKind Kind, string MatchId, uint Start = 0, uint[]? Words = null, bool Ready = false, int Team = -1);
+
+        private enum MeshEngineEventKind { Inputs, Ready, Result, Gone }
 
         /// <summary>A match config fetch: the config when the server sent one this node trusts; why not, when it sent one it does not.</summary>
         private sealed record ConfigAnswer(OVSMatchConfig? Config, string? Rejected);
@@ -92,6 +124,8 @@ namespace OVS.Rollback.Node
         private TimeSpan _lastParent;
         /// <summary>Set when the node decides to stop (the parent is gone); the loop ends and RunAsync returns.</summary>
         private string? _stopReason;
+        /// <summary>The engine raises its mesh events on its receive and tick threads; MeshSession is single-threaded.</summary>
+        private readonly System.Collections.Concurrent.ConcurrentQueue<MeshEngineEvent> _meshEvents = new();
 
         public Node(ILogger logger, ServerConfiguration config, ushort port)
         {
@@ -146,6 +180,12 @@ namespace OVS.Rollback.Node
             // The server tells the cloud a match started through its authenticated status events; a node has no
             // such key, so it posts the key-checked route the TS server has for this instead.
             _engine.MatchStarted += (matchId, key) => _ = Singletons.SharedHTTPHelper.PostMatchKeyedAsync(Constants.Endpoints.OVSMatchStarted, matchId, key);
+            _engine.InputRecordDirectory = _settings.InputRecordDirectory;
+            // Mesh matches only (the engine raises none for another match): queued, handled in MeshTick.
+            _engine.MeshLocalInputs += (matchId, _, start, words) => _meshEvents.Enqueue(new(MeshEngineEventKind.Inputs, matchId, start, words));
+            _engine.MeshLocalReady += (matchId, ready) => _meshEvents.Enqueue(new(MeshEngineEventKind.Ready, matchId, Ready: ready));
+            _engine.MeshLocalResult += (matchId, team) => _meshEvents.Enqueue(new(MeshEngineEventKind.Result, matchId, Team: team));
+            _engine.MeshLocalGone += matchId => _meshEvents.Enqueue(new(MeshEngineEventKind.Gone, matchId));
         }
 
         public async Task RunAsync(CancellationToken ct)
@@ -198,10 +238,19 @@ namespace OVS.Rollback.Node
         {
             var any = new IPEndPoint(IPAddress.Any, 0);
             EndPoint from = any;
-            while (!ct.IsCancellationRequested && _stopReason is null)
+            TimeSpan? stopAt = null;
+            while (true)
             {
-                // Poll instead of a receive timeout: no exception per idle interval.
-                if (_socket.Poll(10_000, SelectMode.SelectRead))
+                if (stopAt is null && (ct.IsCancellationRequested || _stopReason is not null))
+                {
+                    // A mesh node whose game is still in the match sends its leave first: one more second of the loop.
+                    stopAt = _clock.Elapsed + (LeaveMeshOnStop(_clock.Elapsed) ? TimeSpan.FromSeconds(1) : TimeSpan.Zero);
+                }
+                if (stopAt is { } until && _clock.Elapsed >= until) break;
+
+                // Poll instead of a receive timeout: no exception per idle interval. A mesh session is ticked every
+                // millisecond or so: the engine's own-slot predictions arrive on its tick thread and wait for this loop.
+                if (_socket.Poll(_session is { } ms && ms.Mesh is not null && (ms.Role == Role.Mesh || MeshDeciding(ms)) ? 1_000 : 10_000, SelectMode.SelectRead))
                 {
                     int n;
                     try
@@ -284,11 +333,16 @@ namespace OVS.Rollback.Node
             {
                 s.GameDisconnecting = true;
                 _log.LogInformation("Match {Match}: the game is leaving", s.MatchId);
+                if (s.Role == Role.Mesh) LeaveMesh(s, now, "the game sent Disconnecting");
             }
 
             switch (s.Role)
             {
                 case Role.Host when s.Phase == Phase.Serving:
+                    _engine.Deliver(buffer, length, from);
+                    break;
+                case Role.Mesh when !s.MeshStopServing:
+                    // Its own inputs come back through MeshLocalInputs, inside this call; the Tick after it sends them.
                     _engine.Deliver(buffer, length, from);
                     break;
                 case Role.Forwarder when s.Target is not null:
@@ -353,13 +407,30 @@ namespace OVS.Rollback.Node
                         {
                             _log.LogInformation("Match {Match}: path to player {Peer} open at {Live} after {Elapsed:F1} s",
                                 s.MatchId, path.PeerIndex, path.Live, (now - s.Started).TotalSeconds);
+                            s.Mesh?.PathChanged(path.PeerIndex, MeshPathStates.Open, NowMicros());
+                            // While the mesh verdict is pending, neither transition: the verdict decides (MeshAct).
+                            if (MeshDeciding(s)) break;
                             if (s.Role == Role.Forwarder && path.PeerIndex == s.HostIndex) UseTarget(s, path.Live!, relay: false);
-                            if (s.Role == Role.Host && s.Phase == Phase.Punching && s.Expected.All(i => s.Peers[i].State == PeerPathState.Open))
+                            TryHostServe(s);
+                        }
+                    }
+                    break;
+
+                case P2PMessageKind.MeshStatus:
+                case P2PMessageKind.MeshBeacon:
+                case P2PMessageKind.MeshInputs:
+                case P2PMessageKind.MeshTime:
+                case P2PMessageKind.MeshLeave:
+                    // Only on the live address of an open path, which names the sender; anything else is dropped.
+                    if (s?.Mesh is { } mesh)
+                    {
+                        foreach (var peerPath in s.Peers.Values)
+                        {
+                            if (peerPath.State == PeerPathState.Open && from.Equals(peerPath.Live))
                             {
-                                s.Phase = Phase.Serving;
-                                _log.LogInformation("Match {Match}: every path is open; the engine serves this match", s.MatchId);
-                                // The cloud holds the players' "your server is ready" until the host actually serves.
-                                _ = Singletons.SharedHTTPHelper.PostMatchKeyedAsync(Constants.Endpoints.OVSP2PReady, s.MatchId, s.Key);
+                                peerPath.Heard(now);
+                                mesh.OnDatagram(peerPath.PeerIndex, data, NowMicros());
+                                break;
                             }
                         }
                     }
@@ -406,7 +477,7 @@ namespace OVS.Rollback.Node
                 _log.LogInformation("Match {Old}: replaced by match {New} (role was {Role}, phase {Phase})", old.MatchId, nc.MatchData.MatchId, old.Role, old.Phase);
             }
             var s = new Session(nc.MatchData.MatchId, nc.MatchData.Key, nc.PlayerData.PlayerIndex, now) { GameEndPoint = game };
-            _session = s;
+            _session = s;   // a mesh session of the old match goes with it: the new match gets its own
             _log.LogInformation("Match {Match}: the game at {Game} is player {Index}; fetching the match config", s.MatchId, game, s.MyIndex);
             s.ConfigFetch = FetchConfigAsync(s.MatchId, s.Key);
         }
@@ -437,20 +508,29 @@ namespace OVS.Rollback.Node
 
         private void Tick(TimeSpan now)
         {
-            if (_parentToken is not null && now - _lastParent > ParentTimeout)
+            if (_stopReason is null && _parentToken is not null && now - _lastParent > ParentTimeout)
             {
                 _stopReason = $"nothing from the parent process for {ParentTimeout.TotalSeconds:F0} s; the game is gone";
                 return;
             }
 
             var s = _session;
+            DrainMeshEvents(s, now);
             if (s is null) return;
 
             if (now - s.LastGame > TimeSpan.FromSeconds(Math.Max(10, _settings.GameTimeoutSeconds)))
             {
-                _log.LogInformation("Match {Match}: nothing from the game for {Seconds} s; forgetting it", s.MatchId, _settings.GameTimeoutSeconds);
-                _session = null;
-                return;
+                if (s.Role == Role.Mesh && s.Mesh is not null)
+                {
+                    // A mesh session outlives its game (it still carries, acks and forwards): MeshTick ends it.
+                    LeaveMesh(s, now, $"nothing from the game for {_settings.GameTimeoutSeconds} s");
+                }
+                else
+                {
+                    _log.LogInformation("Match {Match}: nothing from the game for {Seconds} s; forgetting it", s.MatchId, _settings.GameTimeoutSeconds);
+                    _session = null;
+                    return;
+                }
             }
 
             switch (s.Phase)
@@ -465,10 +545,20 @@ namespace OVS.Rollback.Node
 
                 case Phase.Punching:
                 case Phase.Serving:
+                    var punchDeadline = TimeSpan.FromSeconds(Math.Max(5, _settings.PunchDeadlineSeconds));
+                    bool spectator = s.GameIndex >= P2PProtocol.FirstSpectatorIndex;
+                    if (s.Role == Role.Host && s.Phase == Phase.Serving && !s.PeersComplete && now - s.Started >= punchDeadline)
+                    {
+                        // Serving on its players' paths: a spectator that has not registered by now is left out.
+                        s.PeersComplete = true;
+                        _log.LogInformation("Match {Match}: the punch deadline passed; no longer registering for spectator(s) {Missing}",
+                            s.MatchId, string.Join(", ", s.Expected.Where(i => !s.Peers[i].HasCandidates)));
+                    }
                     if (_rendezvous is not null && !s.PeersComplete && now >= s.NextRegister)
                     {
                         s.NextRegister = now + TimeSpan.FromMilliseconds(Math.Max(100, _settings.RegisterIntervalMilliseconds));
-                        var register = P2PProtocol.Encode(new RegisterMessage(s.MatchId, s.Key, s.MyIndex, s.Role == Role.Host, _localCandidates));
+                        bool isHost = s.Role == Role.Host || (s.Role == Role.Mesh && s.MyIndex == s.HostIndex);
+                        var register = P2PProtocol.Encode(new RegisterMessage(s.MatchId, s.Key, s.MyIndex, isHost, _localCandidates));
                         Send(register, register.Length, _rendezvous);
                     }
                     foreach (var path in s.Peers.Values)
@@ -477,13 +567,36 @@ namespace OVS.Rollback.Node
                         foreach (var (to, datagram) in path.Tick(now)) Send(datagram, datagram.Length, to);
                         if (path.State != before) OnPathChanged(s, path, now);
                     }
-                    if (s.Phase == Phase.Punching && now - s.Started >= TimeSpan.FromSeconds(Math.Max(5, _settings.PunchDeadlineSeconds)))
+                    if (s.Mesh is not null)
+                    {
+                        // Before the deadline below: the coordinator's session reaches its verdict at the same deadline.
+                        MeshTick(s, now);
+                        if (_session != s) return;
+                    }
+                    bool meshDeciding = MeshDeciding(s);
+                    if (s.Phase == Phase.Punching && now - s.Started >= punchDeadline && spectator)
+                    {
+                        // A spectator decides nothing for the players: its game times out (spec "Spectators"). An
+                        // eligible one with an open path is still waiting for the verdict, not giving up.
+                        if (!s.Eligible || !s.Peers.Values.Any(p => p.State == PeerPathState.Open))
+                            LogSpectatorGaveUp(s, $"no usable path within {_settings.PunchDeadlineSeconds} s");
+                    }
+                    else if (s.Phase == Phase.Punching && now - s.Started >= punchDeadline
+                        && (!meshDeciding || (s.Role == Role.Host && now - s.Started >= punchDeadline + TimeSpan.FromSeconds(1))))
                     {
                         // A peer that never registered (its game never connected) has no candidates and so no path
                         // timeout; the game that connected here has been waiting since s.Started, out of its 45 s.
+                        // (A mesh coordinator's session decides at this deadline; this is its backstop a second later.)
                         FallBack(s, $"not every peer registered within {_settings.PunchDeadlineSeconds} s");
                     }
-                    else if (s.Role == Role.Forwarder && !s.TargetIsRelay && s.Target is not null && !s.HeardFromTarget
+                    else if (meshDeciding && s.Role == Role.Forwarder && !spectator
+                        && now - s.Started >= punchDeadline + TimeSpan.FromSeconds(Math.Max(0, _settings.ForwarderGraceSeconds)))
+                    {
+                        // A mesh player that is not the coordinator and has had no verdict: the coordinator fell back
+                        // (and its notice was lost) or it died. The whole match has to be on one side.
+                        FallBack(s, $"no mesh verdict from the coordinator in {_settings.PunchDeadlineSeconds + _settings.ForwarderGraceSeconds} s");
+                    }
+                    else if (s.Role == Role.Forwarder && !s.TargetIsRelay && s.Target is not null && !s.HeardFromTarget && !spectator
                         && now - s.Started >= TimeSpan.FromSeconds(Math.Max(5, _settings.PunchDeadlineSeconds) + Math.Max(0, _settings.ForwarderGraceSeconds)))
                     {
                         // The path to the host opened, but the host's node never answered the game: it fell back (and
@@ -568,6 +681,8 @@ namespace OVS.Rollback.Node
                 : [s.HostIndex];
             _log.LogInformation("Match {Match}: {Players} human player(s), host is player {Host}; this node is the {Role}",
                 s.MatchId, humans.Count, s.HostIndex, s.Role == Role.Host ? "host" : "forwarder");
+            s.Eligible = MeshEligible(config, out string meshWhy);
+            _log.LogInformation("Match {Match}: {Eligible}: {Why}", s.MatchId, s.Eligible ? "a mesh match if every node agrees" : "not a mesh match", meshWhy);
 
             if (s.Role == Role.Host)
             {
@@ -601,6 +716,54 @@ namespace OVS.Rollback.Node
             }
             s.Phase = Phase.Punching;
             s.NextRegister = now;
+
+            if (s.Eligible)
+            {
+                // A path to every other node (Expected stays the host design's); a spectator's session waits for its index (OnPeers).
+                foreach (var index in config.NodeIndexes())
+                {
+                    if (index != s.MyIndex && !s.Peers.ContainsKey(index)) s.Peers[index] = new PeerPath(s.MyIndex, index, s.Hash, _puncher, now);
+                }
+                if (s.GameIndex < P2PProtocol.FirstSpectatorIndex) CreateMeshSession(s, now);
+            }
+            else if (s.Role == Role.Host && !s.Expected.Any(IsPlayerNode))
+            {
+                // Spectators only (one human against bots, watched): nothing to wait for; their paths are still made.
+                TryHostServe(s);
+            }
+        }
+
+        private static bool IsPlayerNode(ushort index) => index < P2PProtocol.FirstSpectatorIndex;
+
+        /// <summary>
+        /// The host serves once every player's path is open; a spectator's path neither delays it nor sends the match to
+        /// the relay (spec "Spectators in the host design").
+        /// </summary>
+        private void TryHostServe(Session s)
+        {
+            if (s.Role != Role.Host || s.Phase != Phase.Punching) return;
+            if (!s.Expected.Where(IsPlayerNode).All(i => s.Peers[i].State == PeerPathState.Open)) return;
+            s.Phase = Phase.Serving;
+            var missing = s.Expected.Where(i => !IsPlayerNode(i) && s.Peers[i].State != PeerPathState.Open).OrderBy(i => i).ToList();
+            if (missing.Count == 0)
+            {
+                _log.LogInformation("Match {Match}: every path is open; the engine serves this match", s.MatchId);
+            }
+            else if (!s.ServedWithoutSpectatorLogged)
+            {
+                s.ServedWithoutSpectatorLogged = true;
+                _log.LogInformation("Match {Match}: every player's path is open; the engine serves this match without spectator(s) {Missing}, who may still join",
+                    s.MatchId, string.Join(", ", missing));
+            }
+            // The cloud holds the players' "your server is ready" until the host actually serves.
+            _ = Singletons.SharedHTTPHelper.PostMatchKeyedAsync(Constants.Endpoints.OVSP2PReady, s.MatchId, s.Key);
+        }
+
+        private void LogSpectatorGaveUp(Session s, string why)
+        {
+            if (s.SpectatorGaveUpLogged) return;
+            s.SpectatorGaveUpLogged = true;
+            _log.LogInformation("Match {Match}: this spectator's node gives up: {Why}; it does not fall back, and its game will time out", s.MatchId, why);
         }
 
         private void OnPeers(Session s, PeersMessage peers, TimeSpan now)
@@ -608,7 +771,9 @@ namespace OVS.Rollback.Node
             if (!peers.Accepted)
             {
                 _log.LogError("Match {Match}: the rendezvous rejected this node's registration (wrong key?)", s.MatchId);
-                if (s.Role == Role.Forwarder && s.Target is null) FallBack(s, "rendezvous rejected the registration");
+                // A spectator never starts a fallback (no /ovs_p2p_failed because of it): its game times out.
+                if (s.GameIndex >= P2PProtocol.FirstSpectatorIndex) LogSpectatorGaveUp(s, "the rendezvous rejected its registration");
+                else if (s.Role == Role.Forwarder && s.Target is null) FallBack(s, "rendezvous rejected the registration");
                 return;
             }
             if (peers.YourIndex is { } yours && yours != s.MyIndex
@@ -619,8 +784,21 @@ namespace OVS.Rollback.Node
                 // Only a spectator's: a player's index is the game's and the config's. An older rendezvous sends none.
                 _log.LogInformation("Match {Match}: the rendezvous knows this node as spectator {Index} (the game connected as {Game})",
                     s.MatchId, yours, s.GameIndex);
+                ushort old = s.MyIndex;
                 s.MyIndex = yours;
                 foreach (var path in s.Peers.Values) path.MyIndex = yours;
+                if (s.Eligible && s.Config is not null)
+                {
+                    // Resolve made the mesh paths before this node knew its own index: no path to itself, one to the old index.
+                    s.Peers.Remove(yours);
+                    if (s.Config.NodeIndexes().Contains(old) && !s.Peers.ContainsKey(old))
+                        s.Peers[old] = new PeerPath(yours, old, s.Hash, _puncher, now);
+                }
+            }
+            if (s.Eligible && s.Mesh is null && !s.MeshActed && s.GameIndex >= P2PProtocol.FirstSpectatorIndex)
+            {
+                // A spectator's session, now that this node's index is known (an older rendezvous sends none: the game's).
+                CreateMeshSession(s, now);
             }
             if (s.PublicEndPoint is null || !s.PublicEndPoint.Equals(peers.YourPublicEndPoint))
             {
@@ -644,15 +822,23 @@ namespace OVS.Rollback.Node
                         s.MatchId, peer.PlayerIndex, peer.IsHost ? " (host)" : "", peer.PublicEndPoint, string.Join(", ", peer.LocalCandidates));
                 }
             }
-            if (!s.PeersComplete && s.Expected.All(i => s.Peers[i].HasCandidates))
+            // An eligible node needs every node's address, not only the host's: behind a NAT a punch needs both sides probing.
+            var needed = s.Eligible ? s.Peers.Keys : (IEnumerable<ushort>)s.Expected;
+            if (!s.PeersComplete && needed.All(i => s.Peers.TryGetValue(i, out var p) && p.HasCandidates))
             {
                 s.PeersComplete = true;
-                _log.LogInformation("Match {Match}: every expected peer is known ({Count})", s.MatchId, s.Expected.Count);
+                _log.LogInformation("Match {Match}: every expected peer is known ({Count})", s.MatchId, needed.Count());
             }
         }
 
         private void OnPathChanged(Session s, PeerPath path, TimeSpan now)
         {
+            s.Mesh?.PathChanged(path.PeerIndex, path.State switch
+            {
+                PeerPathState.Open => MeshPathStates.Open,
+                PeerPathState.Failed => MeshPathStates.Failed,
+                _ => (byte)0
+            }, NowMicros());
             switch (path.State)
             {
                 case PeerPathState.Failed:
@@ -660,12 +846,349 @@ namespace OVS.Rollback.Node
                         s.MatchId, path.PeerIndex, _puncher.PunchTimeout.TotalSeconds, path.Candidates.Count);
                     // Before anything serves: the whole match goes to the relay, on every node, since each sees the
                     // same failure. A path lost mid-match is only logged; the game's own 45 s timeout decides.
-                    if (s.Phase == Phase.Punching) FallBack(s, $"player {path.PeerIndex} unreachable");
+                    // Not while a mesh verdict is pending (the coordinator's verdict weighs every pair), and never
+                    // because of a spectator, on either end (spec "Spectators in the host design").
+                    if (s.Phase != Phase.Punching) break;
+                    if (s.GameIndex >= P2PProtocol.FirstSpectatorIndex)
+                    {
+                        if (!s.Eligible || s.Peers.Values.All(p => p.State == PeerPathState.Failed))
+                            LogSpectatorGaveUp(s, s.Eligible ? "no path to any node" : $"no path to the host (player {path.PeerIndex})");
+                    }
+                    else if (MeshDeciding(s))
+                    {
+                        // The coordinator's verdict decides.
+                    }
+                    else if (!IsPlayerNode(path.PeerIndex))
+                    {
+                        _log.LogInformation("Match {Match}: spectator {Peer} is unreachable; the players do not wait for it", s.MatchId, path.PeerIndex);
+                    }
+                    else
+                    {
+                        FallBack(s, $"player {path.PeerIndex} unreachable");
+                    }
                     break;
                 case PeerPathState.Probing:
                     _log.LogWarning("Match {Match}: the path to player {Peer} went quiet; probing again", s.MatchId, path.PeerIndex);
                     break;
             }
+        }
+
+        // ── Mesh ──
+
+        /// <summary>The session's clock: microseconds of Stopwatch.GetTimestamp() (the engine takes the ticks themselves).</summary>
+        private static long NowMicros() => MeshTicks.ToMicros(Stopwatch.GetTimestamp(), Stopwatch.Frequency);
+
+        /// <summary>An eligible match whose verdict has not been acted on: the host-design transitions wait for it.</summary>
+        private static bool MeshDeciding(Session s) => s.Eligible && !s.MeshActed;
+
+        private bool MeshEligible(OVSMatchConfig config, out string why)
+        {
+            int players = config.Players.Count(p => !p.IsBot && !OVSMatchConfig.IsSpectatorEntry(p));
+            if (!_settings.Mesh) why = "Node.Mesh is off";
+            else if (_rendezvous is null) why = "no rendezvous is configured";
+            else if (!string.IsNullOrWhiteSpace(_settings.ForceRole)) why = "Node.ForceRole is set";
+            else if (players < _settings.MeshMinPlayers) why = $"{players} human player(s), fewer than Node.MeshMinPlayers ({_settings.MeshMinPlayers})";
+            else
+            {
+                why = $"{players} human players";
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// The mesh session for this node's index (a spectator's once the rendezvous has given it). A config the session
+        /// refuses (a slot past the team slots, say) makes the match a host-design one.
+        /// </summary>
+        private void CreateMeshSession(Session s, TimeSpan now)
+        {
+            var config = s.Config!;
+            try
+            {
+                var rift = ServerConfiguration.Instance.RiftCalculation;
+                // The tick interval the engine will use for this match (RollbackServer.HandleNewConnection's TickIntervalMs).
+                float tickIntervalMs = config.FrameTimeMs(1000f / ServerConfiguration.Instance.Performance.TargetFrameRate);
+                uint grace = ServerConfiguration.Instance.GameLogic.PredictionGraceFrames;
+                var players = config.Players.Where(p => !p.IsBot && !OVSMatchConfig.IsSpectatorEntry(p)).Select(p => p.PlayerIndex).Distinct().OrderBy(i => i).ToList();
+                var spectators = config.NodeIndexes().Where(i => !IsPlayerNode(i)).OrderBy(i => i).ToList();
+                // The session's punch deadline counts from its creation; the node's from s.Started: give it what is left.
+                long deadlineLeft = Math.Max(0, Math.Max(5, _settings.PunchDeadlineSeconds) * 1_000_000L - (long)(now - s.Started).TotalMicroseconds);
+                var options = new MeshOptions(
+                    s.MyIndex, s.HostIndex, players, spectators, config.MaxPlayers - config.NumSpectators, s.Hash, _settings.MeshCarryUnpunched,
+                    Math.Max(0, _settings.MeshNegotiationSeconds) * 1_000_000L, deadlineLeft, Math.Max(0, _settings.MeshVanishMilliseconds) * 1_000L,
+                    string.Equals(rift.PingParitySource, "Median", StringComparison.OrdinalIgnoreCase), rift.PingParityMedianWindowMs * 1_000L, rift.PingAlpha,
+                    (slowest, sum, count) => PingParity.Told(slowest, sum, count, rift, tickIntervalMs),
+                    (last, missed) => InputPredictor.Predict(last, missed, grace));
+                s.Mesh = new MeshSession(options, NowMicros());
+            }
+            catch (ArgumentException e)
+            {
+                _log.LogWarning("Match {Match}: no mesh session ({Error}); the match runs the host design", s.MatchId, e.Message);
+                s.Eligible = false;
+                foreach (var index in s.Peers.Keys.Where(i => !s.Expected.Contains(i)).ToList()) s.Peers.Remove(index);
+                if (s.Role == Role.Forwarder && s.Target is null && s.Peers.TryGetValue(s.HostIndex, out var host) && host.State == PeerPathState.Open)
+                    UseTarget(s, host.Live!, relay: false);
+                TryHostServe(s);
+                return;
+            }
+            _log.LogInformation("Match {Match}: mesh session started as node {Index}; coordinator is player {Coordinator}", s.MatchId, s.MyIndex, s.HostIndex);
+            // Paths that changed before the session existed (a spectator's).
+            foreach (var path in s.Peers.Values)
+            {
+                if (path.State == PeerPathState.Open) s.Mesh.PathChanged(path.PeerIndex, MeshPathStates.Open, NowMicros());
+                else if (path.State == PeerPathState.Failed) s.Mesh.PathChanged(path.PeerIndex, MeshPathStates.Failed, NowMicros());
+            }
+        }
+
+        /// <summary>The engine's mesh events, on the loop thread. Those of another match (a set's previous game) are dropped.</summary>
+        private void DrainMeshEvents(Session? s, TimeSpan now)
+        {
+            while (_meshEvents.TryDequeue(out var e))
+            {
+                if (s?.Mesh is not { } mesh || s.Role != Role.Mesh || e.MatchId != s.MatchId) continue;
+                switch (e.Kind)
+                {
+                    case MeshEngineEventKind.Inputs:
+                        mesh.LocalInputs(e.Start, e.Words, NowMicros());
+                        break;
+                    case MeshEngineEventKind.Ready:
+                        s.MeshGameReady = e.Ready;
+                        if (!s.MeshLeft) s.MeshGameConnected = true;
+                        mesh.LocalGame(s.MeshGameConnected, s.MeshGameReady, s.MeshWinningTeam);
+                        break;
+                    case MeshEngineEventKind.Result:
+                        s.MeshWinningTeam = e.Team;
+                        mesh.LocalGame(s.MeshGameConnected, s.MeshGameReady, s.MeshWinningTeam);
+                        _log.LogInformation("Match {Match}: the game reports team {Team} won", s.MatchId, e.Team);
+                        break;
+                    case MeshEngineEventKind.Gone:
+                        LeaveMesh(s, now, "the engine has seen the game go");
+                        s.MeshGameConnected = false;
+                        mesh.LocalGame(false, s.MeshGameReady, s.MeshWinningTeam);
+                        break;
+                }
+            }
+        }
+
+        /// <summary>One turn of the mesh, every loop iteration while the session lives.</summary>
+        private void MeshTick(Session s, TimeSpan now)
+        {
+            var mesh = s.Mesh!;
+            if (s.Role == Role.Mesh && !s.MeshGameConnected && !s.MeshLeft && _engine.HasMatch(s.MatchId))
+            {
+                // The engine made the match on the game's NewConnection: the closest thing to "connected" it exposes.
+                s.MeshGameConnected = true;
+                mesh.LocalGame(true, s.MeshGameReady, s.MeshWinningTeam);
+            }
+            mesh.Tick(NowMicros());
+            FlushMesh(s, mesh);
+
+            if (!s.MeshActed && mesh.Mode != MeshMode.Deciding)
+            {
+                MeshAct(s, mesh);
+                if (_session != s || s.Mesh is null) return;
+            }
+            if (s.Role != Role.Mesh)
+            {
+                // The coordinator's session under a Host verdict: beacons only, while a node could still be waiting for
+                // the verdict. By the punch deadline plus the forwarder grace one without it has fallen back on its own.
+                if (now - s.Started >= TimeSpan.FromSeconds(Math.Max(5, _settings.PunchDeadlineSeconds) + Math.Max(0, _settings.ForwarderGraceSeconds)))
+                {
+                    s.Mesh = null;
+                    _log.LogInformation("Match {Match}: no node can still be waiting for the Host verdict; the mesh session ends", s.MatchId);
+                }
+                return;
+            }
+
+            string id = s.MatchId;
+            bool coordinator = s.MyIndex == s.HostIndex;
+            // Not before the engine has the match: it ignores frames for a match it does not have, and the session gives each once.
+            if (_engine.HasMatch(id))
+            {
+                while (mesh.TryDequeueAccepted(out int slot, out uint start, out uint[] words)) _engine.DeliverMeshInputs(id, slot, start, words);
+            }
+            uint hold = mesh.HoldFrontier;
+            if (hold != s.MeshHoldFrontier)
+            {
+                s.MeshHoldFrontier = hold;
+                _engine.SetMeshHoldFrontier(id, hold);
+            }
+            short told = mesh.ToldPing;
+            if (told != s.MeshToldPing)
+            {
+                s.MeshToldPing = told;
+                _engine.SetMeshToldPing(id, told);
+                _log.LogInformation("Match {Match}: every game is told a ping of {Told} ms", id, told);
+            }
+            if (mesh.Started)
+            {
+                long epoch = mesh.EpochLocalMicros;
+                if (!s.MeshEngineStarted)
+                {
+                    s.MeshEngineStarted = true;
+                    s.MeshEpochMicros = epoch;
+                    _engine.StartMesh(id, MeshTicks.ToTicks(epoch, Stopwatch.Frequency));
+                    _log.LogInformation("Match {Match}: the mesh starts; frame 0 is {Offset:F1} ms from now", id, (epoch - NowMicros()) / 1000.0);
+                    // MatchStarted is never raised for a mesh match: the coordinator's node tells the cloud.
+                    if (coordinator) _ = Singletons.SharedHTTPHelper.PostMatchKeyedAsync(Constants.Endpoints.OVSMatchStarted, id, s.Key);
+                }
+                else if (epoch != s.MeshEpochMicros)
+                {
+                    s.MeshEpochMicros = epoch;
+                    _engine.SetMeshEpoch(id, MeshTicks.ToTicks(epoch, Stopwatch.Frequency));
+                }
+                if (now >= s.NextHoldSample)
+                {
+                    // MeshLargestGap resets on each read: once a second, not every tick.
+                    s.NextHoldSample = now + TimeSpan.FromSeconds(1);
+                    uint gap = _engine.MeshLargestGap(id);
+                    bool held = gap > (uint)Math.Max(0, _settings.MeshHoldFrames);
+                    if (held && !s.InHold)
+                    {
+                        s.InHold = true;
+                        s.HoldSince = now;
+                        s.HoldLargestGap = gap;
+                        _log.LogInformation("Match {Match}: hold entered; the game is {Gap} frames past the slowest player", id, gap);
+                    }
+                    else if (held)
+                    {
+                        s.HoldLargestGap = Math.Max(s.HoldLargestGap, gap);
+                    }
+                    else if (s.InHold)
+                    {
+                        s.InHold = false;
+                        _log.LogInformation("Match {Match}: hold left after {Seconds:F1} s; largest gap {Gap} frames", id, (now - s.HoldSince).TotalSeconds, s.HoldLargestGap);
+                    }
+                }
+            }
+
+            if (!s.MeshStopServing)
+            {
+                if (mesh.OutOfMatch)
+                {
+                    // The slot is already fixed: no leave to send.
+                    s.MeshStopServing = true;
+                    _log.LogInformation("Match {Match}: this node is out of the match (its slot was fixed below what its game was told); no longer answering the game", id);
+                }
+                else if (_engine.MeshFullStopSeconds(id) >= Math.Max(1, _settings.MeshHoldAbandonSeconds))
+                {
+                    s.MeshStopServing = true;
+                    _log.LogWarning("Match {Match}: no longer answering the game: it has been held at a full stop for {Seconds} s", id, _settings.MeshHoldAbandonSeconds);
+                    // Leave, so the coordinator can fix this slot.
+                    LeaveMesh(s, now, "held at a full stop too long");
+                }
+            }
+
+            // Freezes and fixes, logged on change only. A fix "after a freeze" is one whose freeze bit this node saw.
+            byte freeze = mesh.FreezeMask;
+            byte appeared = (byte)(freeze & ~s.MeshFreezeLast);
+            s.MeshFreezeLast = freeze;
+            s.MeshFreezeSeen |= freeze;
+            for (int slot = 0; slot < 8; slot++)
+            {
+                byte bit = (byte)(1 << slot);
+                if ((appeared & bit) != 0)
+                    _log.LogInformation("Match {Match}: player {Slot} has gone quiet; waiting for the others to agree on its last frame", id, slot);
+                if ((s.MeshFixedLogged & bit) == 0 && mesh.TryGetFixed(slot, out uint lastFrame))
+                {
+                    s.MeshFixedLogged |= bit;
+                    _log.LogInformation("Match {Match}: player {Slot}'s last frame is fixed at {Frame} (after {Cause})", id, slot, lastFrame,
+                        (s.MeshFreezeSeen & bit) != 0 ? "a freeze" : "a leave, as far as this node saw");
+                }
+            }
+
+            if (s.MeshFixedAt is null && mesh.AllPlayersFixed)
+            {
+                s.MeshFixedAt = now;
+                _log.LogInformation("Match {Match}: every player's last frame is fixed", id);
+                if (coordinator)
+                {
+                    // What the engine posts at the end of a match it hosts (RollbackServer's SendEndMatchAsync call); once.
+                    _log.LogInformation("Match {Match}: telling the server the match ended", id);
+                    _ = Singletons.SharedHTTPHelper.SendEndMatchAsync(id, s.Key);
+                }
+            }
+
+            // A session whose game has left lives on to carry and forward, until every player is fixed (and the beacon
+            // that says so has had two seconds of repeats) or the game timeout after the leave.
+            var gameTimeout = TimeSpan.FromSeconds(Math.Max(10, _settings.GameTimeoutSeconds));
+            if (s.MeshLeft && ((s.MeshFixedAt is { } fixedAt && now - fixedAt >= TimeSpan.FromSeconds(2)) || now - s.MeshLeftAt >= gameTimeout))
+            {
+                _log.LogInformation("Match {Match}: the mesh session ends ({Why})", id, s.MeshFixedAt is not null ? "every player is fixed" : "the game timeout after the leave");
+                _session = null;
+            }
+        }
+
+        private void FlushMesh(Session s, MeshSession mesh)
+        {
+            while (mesh.TryDequeueOutgoing(out ushort to, out byte[] datagram))
+            {
+                if (s.Peers.TryGetValue(to, out var path) && path.State == PeerPathState.Open && path.Live is { } live)
+                    Send(datagram, datagram.Length, live);
+            }
+        }
+
+        /// <summary>Acts on the session's verdict, once.</summary>
+        private void MeshAct(Session s, MeshSession mesh)
+        {
+            s.MeshActed = true;
+            _log.LogInformation("Match {Match}: mesh verdict {Mode}: {Reason}", s.MatchId, mesh.Mode, mesh.ModeReason);
+            switch (mesh.Mode)
+            {
+                case MeshMode.Mesh:
+                    _engine.PreloadMatchConfig(s.MatchId, s.Config!);
+                    _engine.ConfigureMesh(s.MatchId, new RollbackServer.MeshMatchOptions(
+                        s.GameIndex, Math.Max(0, _settings.MeshHoldFrames), _settings.MeshHoldMaxRift));
+                    s.Role = Role.Mesh;
+                    s.Phase = Phase.Serving;
+                    s.Target = null;
+                    s.TargetIsRelay = false;
+                    _log.LogInformation("Match {Match}: this node's engine serves its own game; the other slots come from the mesh", s.MatchId);
+                    if (s.MyIndex == s.HostIndex)
+                    {
+                        _ = Singletons.SharedHTTPHelper.PostMatchKeyedAsync(Constants.Endpoints.OVSP2PReady, s.MatchId, s.Key);
+                    }
+                    break;
+
+                case MeshMode.Host:
+                case MeshMode.OlderHost:
+                    if (s.Role == Role.Host)
+                    {
+                        // The coordinator keeps its session: its Host beacon is repeated for a node that missed it.
+                        TryHostServe(s);
+                        break;
+                    }
+                    // The host design, exactly: only the path to the host, which this node forwards to once it is open.
+                    s.Mesh = null;
+                    foreach (var index in s.Peers.Keys.Where(i => !s.Expected.Contains(i)).ToList()) s.Peers.Remove(index);
+                    s.PeersComplete = s.Expected.All(i => s.Peers.TryGetValue(i, out var p) && p.HasCandidates);
+                    if (s.Role == Role.Forwarder && s.Target is null && s.Peers.TryGetValue(s.HostIndex, out var host) && host.State == PeerPathState.Open)
+                        UseTarget(s, host.Live!, relay: false);
+                    break;
+
+                case MeshMode.Relay:
+                    FallBack(s, mesh.ModeReason);
+                    break;
+            }
+        }
+
+        /// <summary>The local game has left the match (Disconnecting, gone from the engine, timed out, or the node is stopping): once.</summary>
+        private void LeaveMesh(Session s, TimeSpan now, string why)
+        {
+            if (s.MeshLeft || s.Mesh is null) return;
+            s.MeshLeft = true;
+            s.MeshLeftAt = now;
+            s.Mesh.LocalLeft(NowMicros());
+            _log.LogInformation("Match {Match}: the game leaves the mesh ({Why}); the session stays to carry and forward", s.MatchId, why);
+        }
+
+        /// <summary>The node is stopping: a mesh player whose game is still in the match leaves first. True when there is a leave to send.</summary>
+        private bool LeaveMeshOnStop(TimeSpan now)
+        {
+            var s = _session;
+            if (s is null || s.Role != Role.Mesh || s.Mesh is null || s.MeshLeft || !IsPlayerNode(s.GameIndex)) return false;
+            LeaveMesh(s, now, "the node is stopping");
+            return true;
         }
 
         private void UseTarget(Session s, IPEndPoint target, bool relay)
@@ -679,6 +1202,12 @@ namespace OVS.Rollback.Node
         private void FallBack(Session s, string reason)
         {
             if (s.RelayLookup is not null) return;      // already asked
+            if (s.Eligible)
+            {
+                // The match goes to the relay (never from a mesh-serving node): the session goes, and with it its traffic.
+                s.Mesh = null;
+                s.MeshActed = true;
+            }
             if (s.Role == Role.Host)
             {
                 // The peers that reached this node must follow it, or they wait on a host that no longer hosts.

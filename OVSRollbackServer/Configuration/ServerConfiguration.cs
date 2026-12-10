@@ -317,6 +317,15 @@ namespace OVS.Rollback.Configuration
             Node.PortFile = GetEnvString("Node__PortFile", Node.PortFile) ?? "";
             Node.ParentToken = GetEnvString("Node__ParentToken", Node.ParentToken) ?? "";
             Node.ParentTimeoutSeconds = GetEnvInt("Node__ParentTimeoutSeconds", Node.ParentTimeoutSeconds);
+            Node.Mesh = GetEnvBool("Node__Mesh", Node.Mesh);
+            Node.MeshMinPlayers = GetEnvInt("Node__MeshMinPlayers", Node.MeshMinPlayers);
+            Node.MeshCarryUnpunched = GetEnvBool("Node__MeshCarryUnpunched", Node.MeshCarryUnpunched);
+            Node.MeshNegotiationSeconds = GetEnvInt("Node__MeshNegotiationSeconds", Node.MeshNegotiationSeconds);
+            Node.MeshHoldFrames = GetEnvInt("Node__MeshHoldFrames", Node.MeshHoldFrames);
+            Node.MeshHoldMaxRift = GetEnvFloat("Node__MeshHoldMaxRift", Node.MeshHoldMaxRift);
+            Node.MeshVanishMilliseconds = GetEnvInt("Node__MeshVanishMilliseconds", Node.MeshVanishMilliseconds);
+            Node.MeshHoldAbandonSeconds = GetEnvInt("Node__MeshHoldAbandonSeconds", Node.MeshHoldAbandonSeconds);
+            Node.InputRecordDirectory = GetEnvString("Node__InputRecordDirectory", Node.InputRecordDirectory) ?? "";
             Server.VerboseLogging = GetEnvBool("Server__VerboseLogging", Server.VerboseLogging);
             Server.MementoMori = GetEnvBool("Server__MementoMori", Server.MementoMori);
 
@@ -543,6 +552,43 @@ namespace OVS.Rollback.Configuration
         /// <summary>Seconds without a Parent keepalive before the node exits (when ParentToken is set).</summary>
         [NodeScope(NodeScope.Player)]
         public int ParentTimeoutSeconds { get; set; } = 10;
+        /// <summary>
+        /// The full mesh is used when a match qualifies (MeshMinPlayers human players or more): every node runs the
+        /// engine for its own game and exchanges inputs directly with every other node. Off by default in the class;
+        /// the node's built-in node.appsettings.json turns it on.
+        /// </summary>
+        [NodeScope(NodeScope.Fairness)]
+        public bool Mesh { get; set; } = false;
+        /// <summary>Human players from which a match qualifies for the mesh.</summary>
+        [NodeScope(NodeScope.Fairness)]
+        public int MeshMinPlayers { get; set; } = 3;
+        /// <summary>
+        /// True: a player pair without a direct path is carried through another node of the mesh. False: such a pair
+        /// sends the whole match to the relay.
+        /// </summary>
+        [NodeScope(NodeScope.Fairness)]
+        public bool MeshCarryUnpunched { get; set; } = true;
+        /// <summary>Seconds to wait for a peer's first mesh message before treating it as an older node.</summary>
+        [NodeScope(NodeScope.Fairness)]
+        public int MeshNegotiationSeconds { get; set; } = 3;
+        /// <summary>Frames past the hold frontier before the game is slowed.</summary>
+        [NodeScope(NodeScope.Fairness)]
+        public int MeshHoldFrames { get; set; } = 8;
+        /// <summary>The largest rift the hold reports to the game.</summary>
+        [NodeScope(NodeScope.Fairness)]
+        public float MeshHoldMaxRift { get; set; } = 20.0f;
+        /// <summary>Milliseconds of silence from a player before the coordinator freezes that player's slot.</summary>
+        [NodeScope(NodeScope.Fairness)]
+        public int MeshVanishMilliseconds { get; set; } = 2000;
+        /// <summary>Seconds of full stop after which the node stops answering its game.</summary>
+        [NodeScope(NodeScope.Fairness)]
+        public int MeshHoldAbandonSeconds { get; set; } = 10;
+        /// <summary>
+        /// A directory where the node records the inputs it told its game, for comparing a match across players.
+        /// Empty: nothing is recorded.
+        /// </summary>
+        [NodeScope(NodeScope.Player)]
+        public string InputRecordDirectory { get; set; } = String.Empty;
     }
 
     public class PerformanceSettings

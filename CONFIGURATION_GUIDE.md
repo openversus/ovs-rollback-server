@@ -391,6 +391,23 @@ correction law against production logs (details in the reverse-engineering archi
 | `LogTickPerformance` | bool | true | Log tick performance metrics |
 | `TickPerformanceInterval` | int | 500 | Log performance every N ticks |
 
+### Node (P2P)
+The P2P node (`node.appsettings.json`) reads this section; the server ignores it. The full mesh settings below are
+the same for everyone in a match: a release node takes them from its built-in copy of `node.appsettings.json` or from
+the server's signed update, never from the player's own file.
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `Mesh` | bool | false (true in `node.appsettings.json`) | Use the full mesh when a match qualifies: every node runs the engine for its own game and exchanges inputs directly with every other node. Same for everyone in a match: the built-in value or the server's signed update |
+| `MeshMinPlayers` | int | 3 | Human players from which a match qualifies for the mesh. Same for everyone in a match: the built-in value or the server's signed update |
+| `MeshCarryUnpunched` | bool | true | A player pair without a direct path is carried through another node; `false` sends the whole match to the relay instead. Same for everyone in a match: the built-in value or the server's signed update |
+| `MeshNegotiationSeconds` | int | 3 | Seconds to wait for a peer's first mesh message before treating it as an older node. Same for everyone in a match: the built-in value or the server's signed update |
+| `MeshHoldFrames` | int | 8 | Frames past the hold frontier before the game is slowed. Same for everyone in a match: the built-in value or the server's signed update |
+| `MeshHoldMaxRift` | float | 20.0 | The largest rift the hold reports to the game. Same for everyone in a match: the built-in value or the server's signed update |
+| `MeshVanishMilliseconds` | int | 2000 | Silence from a player before the coordinator freezes that player's slot. Same for everyone in a match: the built-in value or the server's signed update |
+| `MeshHoldAbandonSeconds` | int | 10 | Seconds of full stop after which the node stops answering its game. Same for everyone in a match: the built-in value or the server's signed update |
+| `InputRecordDirectory` | string | "" | Where the node records the inputs it told its game, for comparing a match across players; empty records nothing. The player's own setting, read from their file |
+
 ---
 
 ## Testing Configuration
