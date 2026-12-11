@@ -317,6 +317,15 @@ namespace OVS.Rollback.Configuration
             Node.PortFile = GetEnvString("Node__PortFile", Node.PortFile) ?? "";
             Node.ParentToken = GetEnvString("Node__ParentToken", Node.ParentToken) ?? "";
             Node.ParentTimeoutSeconds = GetEnvInt("Node__ParentTimeoutSeconds", Node.ParentTimeoutSeconds);
+            Node.Mesh = GetEnvBool("Node__Mesh", Node.Mesh);
+            Node.MeshMinPlayers = GetEnvInt("Node__MeshMinPlayers", Node.MeshMinPlayers);
+            Node.MeshCarryUnpunched = GetEnvBool("Node__MeshCarryUnpunched", Node.MeshCarryUnpunched);
+            Node.MeshNegotiationSeconds = GetEnvInt("Node__MeshNegotiationSeconds", Node.MeshNegotiationSeconds);
+            Node.MeshHoldFrames = GetEnvInt("Node__MeshHoldFrames", Node.MeshHoldFrames);
+            Node.MeshHoldMaxRift = GetEnvFloat("Node__MeshHoldMaxRift", Node.MeshHoldMaxRift);
+            Node.MeshVanishFrames = GetEnvInt("Node__MeshVanishFrames", Node.MeshVanishFrames);
+            Node.MeshHoldAbandonSeconds = GetEnvInt("Node__MeshHoldAbandonSeconds", Node.MeshHoldAbandonSeconds);
+            Node.InputRecordDirectory = GetEnvString("Node__InputRecordDirectory", Node.InputRecordDirectory) ?? "";
             Server.VerboseLogging = GetEnvBool("Server__VerboseLogging", Server.VerboseLogging);
             Server.MementoMori = GetEnvBool("Server__MementoMori", Server.MementoMori);
 
@@ -543,6 +552,62 @@ namespace OVS.Rollback.Configuration
         /// <summary>Seconds without a Parent keepalive before the node exits (when ParentToken is set).</summary>
         [NodeScope(NodeScope.Player)]
         public int ParentTimeoutSeconds { get; set; } = 10;
+        /// <summary>
+        /// The full mesh is used when a match qualifies (MeshMinPlayers human players or more): every node runs the
+        /// engine for its own game and exchanges inputs directly with every other node. Off by default in the class;
+        /// the node's built-in node.appsettings.json turns it on.
+        /// </summary>
+        [NodeScope(NodeScope.Fairness)]
+        public bool Mesh { get; set; } = false;
+        /// <summary>Human players from which a match qualifies for the mesh.</summary>
+        [NodeScope(NodeScope.Fairness)]
+        public int MeshMinPlayers { get; set; } = 3;
+        /// <summary>
+        /// True: a player pair without a direct path is carried through another node of the mesh. False: such a pair
+        /// sends the whole match to the relay.
+        /// </summary>
+        [NodeScope(NodeScope.Fairness)]
+        public bool MeshCarryUnpunched { get; set; } = true;
+        /// <summary>Seconds to wait for a peer's first mesh message before treating it as an older node.</summary>
+        [NodeScope(NodeScope.Fairness)]
+        public int MeshNegotiationSeconds { get; set; } = 3;
+        /// <summary>
+        /// Frames past the hold frontier before the game is slowed. Each frame added here adds one to how far a game ends
+        /// up past a silent player before its slot is frozen (see MeshVanishFrames); the game's limit is 30.
+        /// </summary>
+        [NodeScope(NodeScope.Fairness)]
+        public int MeshHoldFrames { get; set; } = 10;
+        /// <summary>
+        /// The largest rift the hold reports to the game. Never more than 49, whatever this says: above 50 the game
+        /// disconnects. At 45 the game runs at about an eighth of the match's rate.
+        /// </summary>
+        [NodeScope(NodeScope.Fairness)]
+        public float MeshHoldMaxRift { get; set; } = 45.0f;
+        /// <summary>
+        /// Frames of the match's own clock a player may be silent before the coordinator freezes its slot (90 is 1.5 s at
+        /// 60 Hz, 1.36 s at 66, 1.25 s at 72). Counted in frames because the limit it guards is in frames: a held game is
+        /// slowed, never stopped, and a game disconnects when an input it assumed 30 or more frames back turns out
+        /// different. With MeshHoldFrames at 10, the hold reaches its cap about 32 frames into a silence, at a gap near 16;
+        /// from there the game advances about 0.13 frames per frame (an eighth of the match's rate). So 90 frames of
+        /// silence plus the short round that follows (about 0.3 s, 18 to 22 frames) leaves it about 26 frames past the
+        /// silent player by this model (a bench measured about 3 fewer than the model, so expect about 23), inside the
+        /// game's limit of 30. Each frame added to MeshHoldFrames adds one to that distance. A longer limit risks
+        /// disconnecting everyone who waited.
+        /// </summary>
+        [NodeScope(NodeScope.Fairness)]
+        public int MeshVanishFrames { get; set; } = 90;
+        /// <summary>
+        /// Seconds the node's game has been held without a break (the hold engaged on every tick) after which the node
+        /// gives up: it tells the game the match is over and stops answering it.
+        /// </summary>
+        [NodeScope(NodeScope.Fairness)]
+        public int MeshHoldAbandonSeconds { get; set; } = 10;
+        /// <summary>
+        /// A directory where the node records the inputs it told its game, for comparing a match across players.
+        /// Empty: nothing is recorded.
+        /// </summary>
+        [NodeScope(NodeScope.Player)]
+        public string InputRecordDirectory { get; set; } = String.Empty;
     }
 
     public class PerformanceSettings

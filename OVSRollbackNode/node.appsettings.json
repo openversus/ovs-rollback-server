@@ -28,7 +28,16 @@
     "GameTimeoutSeconds": 60,
     "PortFile": "",
     "ParentToken": "",
-    "ParentTimeoutSeconds": 10
+    "ParentTimeoutSeconds": 10,
+    "Mesh": true,
+    "MeshMinPlayers": 3,
+    "MeshCarryUnpunched": true,
+    "MeshNegotiationSeconds": 3,
+    "MeshHoldFrames": 10,
+    "MeshHoldMaxRift": 45.0,
+    "MeshVanishFrames": 90,
+    "MeshHoldAbandonSeconds": 10,
+    "InputRecordDirectory": ""
   },
 
   "Performance": {

@@ -25,6 +25,11 @@ namespace OVS.Rollback.Models
         /// the slowest remote round trip (RiftCalculation.HostPingParity) so its input delay matches theirs.
         /// </summary>
         public short PingOverride { get; set; } = -1;
+        /// <summary>
+        /// What the engine sent this recipient, when RollbackServer.InputRecordDirectory is set; owned and closed by
+        /// MatchState (a reconnect gets a new PlayerInfo and the same record).
+        /// </summary>
+        internal OVS.Rollback.Core.InputRecord? InputRecord;
 
         // ── Sequence tracking ──
         public uint LastSeqRecv { get; set; }

@@ -160,13 +160,66 @@ namespace OVS.Rollback.Models
         public bool TryBroadcastPlayersConfiguration() =>
             Interlocked.CompareExchange(ref _playersConfigurationBroadcast, 1, 0) == 0;
 
+        /// <summary>PlayersConfiguration has been broadcast (TryBroadcastPlayersConfiguration has returned true once).</summary>
+        public bool PlayersConfigurationBroadcast => Volatile.Read(ref _playersConfigurationBroadcast) == 1;
+
         // ── Tick loop control ──
         private int _tickRunning;
         public bool IsTickRunning => Volatile.Read(ref _tickRunning) == 1;
         public bool TryStartTick() => Interlocked.CompareExchange(ref _tickRunning, 1, 0) == 0;
         public void StopTick() => Volatile.Write(ref _tickRunning, 0);
 
+        // ── Mesh mode (RollbackServer.ConfigureMesh); null for every other match ──
+        private MeshMatchState? _mesh;
+        public MeshMatchState? Mesh => Volatile.Read(ref _mesh);
+
+        /// <summary>Hangs <paramref name="mesh"/> on the match unless one already hangs there; returns the one that does.</summary>
+        internal MeshMatchState AttachMesh(MeshMatchState mesh)
+        {
+            var existing = Interlocked.CompareExchange(ref _mesh, mesh, null) ?? mesh;
+            existing.Match = this;
+            return existing;
+        }
+
         // ── NEW: Pre-allocated tick workspace (object pooling) ──
         public TickWorkspace? Workspace { get; set; }
+
+        // ── Input records (RollbackServer.InputRecordDirectory), by path; only this match's tick thread uses them ──
+        private Dictionary<string, InputRecord>? _inputRecords;
+
+        /// <summary>
+        /// The record of what is sent to <paramref name="player"/>, created on first use as
+        /// <c>&lt;directory&gt;/&lt;matchId&gt;.&lt;playerIndex&gt;.inputs</c> (a spectator:
+        /// <c>&lt;matchId&gt;.spec&lt;port&gt;.inputs</c>), and cached on the player. A record that failed to open is
+        /// kept (off), so it is not retried every tick.
+        /// </summary>
+        internal InputRecord InputRecordFor(PlayerInfo player, string directory, Microsoft.Extensions.Logging.ILogger? logger)
+        {
+            string id = string.Join('_', MatchId.Split(Path.GetInvalidFileNameChars()));
+            string name = player.IsSpectator
+                ? $"{id}.spec{player.EndPoint?.Port}.inputs"
+                : $"{id}.{player.PlayerIndex}.inputs";
+            string path = Path.Combine(directory, name);
+            _inputRecords ??= [];
+            if (!_inputRecords.TryGetValue(path, out var record))
+            {
+                record = new InputRecord(path, TeamSlotCount, logger);
+                _inputRecords[path] = record;
+            }
+            return player.InputRecord = record;
+        }
+
+        internal void FlushInputRecords()
+        {
+            if (_inputRecords == null) return;
+            foreach (var record in _inputRecords.Values) record.Flush();
+        }
+
+        internal void CloseInputRecords()
+        {
+            if (_inputRecords == null) return;
+            foreach (var record in _inputRecords.Values) record.Dispose();
+            _inputRecords = null;
+        }
     }
 }

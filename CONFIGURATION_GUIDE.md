@@ -391,6 +391,23 @@ correction law against production logs (details in the reverse-engineering archi
 | `LogTickPerformance` | bool | true | Log tick performance metrics |
 | `TickPerformanceInterval` | int | 500 | Log performance every N ticks |
 
+### Node (P2P)
+The P2P node (`node.appsettings.json`) reads this section; the server ignores it. The full mesh settings below are
+the same for everyone in a match: a release node takes them from its built-in copy of `node.appsettings.json` or from
+the server's signed update, never from the player's own file.
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `Mesh` | bool | false (true in `node.appsettings.json`) | Use the full mesh when a match qualifies: every node runs the engine for its own game and exchanges inputs directly with every other node. Same for everyone in a match: the built-in value or the server's signed update |
+| `MeshMinPlayers` | int | 3 | Human players from which a match qualifies for the mesh. Same for everyone in a match: the built-in value or the server's signed update |
+| `MeshCarryUnpunched` | bool | true | A player pair without a direct path is carried through another node; `false` sends the whole match to the relay instead. Same for everyone in a match: the built-in value or the server's signed update |
+| `MeshNegotiationSeconds` | int | 3 | Seconds to wait for a peer's first mesh message before treating it as an older node. Same for everyone in a match: the built-in value or the server's signed update |
+| `MeshHoldFrames` | int | 10 | Frames past the hold frontier before the game is slowed. Each frame added adds one to how far a game ends up past a silent player before its slot is frozen (see `MeshVanishFrames`); the game's limit is 30. Same for everyone in a match: the built-in value or the server's signed update |
+| `MeshHoldMaxRift` | float | 45.0 | The largest rift the hold reports to the game; never more than 49, whatever this says, because above 50 the game disconnects. At 45 the game runs at about an eighth of the match's rate (7.7 frames a second at 60 Hz, 8.5 at 66, 9.3 at 72). Same for everyone in a match: the built-in value or the server's signed update |
+| `MeshVanishFrames` | int | 90 | Frames of the match's own clock a player may be silent before the coordinator freezes its slot (1.5 s at 60 Hz, 1.36 s at 66, 1.25 s at 72). A held game is slowed, never stopped, and a game disconnects when an input it assumed 30 or more frames back turns out different. With `MeshHoldFrames` at 10, the hold reaches its cap about 32 frames into a silence, at a gap near 16; from there the game advances about 0.13 frames per frame (an eighth of the match's rate), so 90 frames of silence plus the short round that follows (about 0.3 s, 18 to 22 frames) leaves it about 26 frames past the silent player by this model (a bench measured about 3 fewer than the model, so expect about 23), inside the game's limit of 30. Each frame added to `MeshHoldFrames` adds one to that distance. A longer limit risks disconnecting everyone who waited. Same for everyone in a match: the built-in value or the server's signed update |
+| `MeshHoldAbandonSeconds` | int | 10 | Seconds the node's game has been held without a break (the hold engaged on every tick) after which the node gives up: it tells the game the match is over and stops answering it. Same for everyone in a match: the built-in value or the server's signed update |
+| `InputRecordDirectory` | string | "" | Where the node records the inputs it told its game, for comparing a match across players; empty records nothing. The player's own setting, read from their file |
+
 ---
 
 ## Testing Configuration
