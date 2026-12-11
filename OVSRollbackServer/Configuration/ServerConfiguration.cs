@@ -571,9 +571,12 @@ namespace OVS.Rollback.Configuration
         /// <summary>Seconds to wait for a peer's first mesh message before treating it as an older node.</summary>
         [NodeScope(NodeScope.Fairness)]
         public int MeshNegotiationSeconds { get; set; } = 3;
-        /// <summary>Frames past the hold frontier before the game is slowed.</summary>
+        /// <summary>
+        /// Frames past the hold frontier before the game is slowed. Each frame added here adds one to how far a game ends
+        /// up past a silent player before its slot is frozen (see MeshVanishFrames); the game's limit is 30.
+        /// </summary>
         [NodeScope(NodeScope.Fairness)]
-        public int MeshHoldFrames { get; set; } = 8;
+        public int MeshHoldFrames { get; set; } = 10;
         /// <summary>
         /// The largest rift the hold reports to the game. Never more than 49, whatever this says: above 50 the game
         /// disconnects. At 45 the game runs at about an eighth of the match's rate.
@@ -584,10 +587,12 @@ namespace OVS.Rollback.Configuration
         /// Frames of the match's own clock a player may be silent before the coordinator freezes its slot (90 is 1.5 s at
         /// 60 Hz, 1.36 s at 66, 1.25 s at 72). Counted in frames because the limit it guards is in frames: a held game is
         /// slowed, never stopped, and a game disconnects when an input it assumed 30 or more frames back turns out
-        /// different. The hold reaches its cap about 30 frames into a silence, at a gap near 14; from there the game
-        /// advances about 0.13 frames per frame (an eighth of the match's rate). So 90 frames of silence plus the short
-        /// round that follows (about 0.3 s, 18 to 22 frames) leaves it about 24 frames past the silent player, inside the
-        /// limit of 30. A longer limit risks disconnecting everyone who waited.
+        /// different. With MeshHoldFrames at 10, the hold reaches its cap about 32 frames into a silence, at a gap near 16;
+        /// from there the game advances about 0.13 frames per frame (an eighth of the match's rate). So 90 frames of
+        /// silence plus the short round that follows (about 0.3 s, 18 to 22 frames) leaves it about 26 frames past the
+        /// silent player by this model (a bench measured about 3 fewer than the model, so expect about 23), inside the
+        /// game's limit of 30. Each frame added to MeshHoldFrames adds one to that distance. A longer limit risks
+        /// disconnecting everyone who waited.
         /// </summary>
         [NodeScope(NodeScope.Fairness)]
         public int MeshVanishFrames { get; set; } = 90;

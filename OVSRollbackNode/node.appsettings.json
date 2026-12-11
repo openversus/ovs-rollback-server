@@ -33,7 +33,7 @@
     "MeshMinPlayers": 3,
     "MeshCarryUnpunched": true,
     "MeshNegotiationSeconds": 3,
-    "MeshHoldFrames": 8,
+    "MeshHoldFrames": 10,
     "MeshHoldMaxRift": 45.0,
     "MeshVanishFrames": 90,
     "MeshHoldAbandonSeconds": 10,
