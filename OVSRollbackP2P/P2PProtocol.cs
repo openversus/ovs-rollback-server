@@ -46,7 +46,7 @@ namespace OVS.Rollback.P2P
     /// <summary>The mode a <see cref="MeshBeaconMessage"/> announces.</summary>
     public static class MeshModes
     {
-        public const byte Deciding = 0, Mesh = 1, Host = 2;
+        public const byte Deciding = 0, Mesh = 1, Host = 2, Relay = 3;
     }
 
     /// <summary>The state of one path in a <see cref="MeshPathReport"/>.</summary>
@@ -60,11 +60,12 @@ namespace OVS.Rollback.P2P
 
     /// <summary>
     /// What is known of one node: its record's sequence (higher wins), its <see cref="MeshState"/> bits, the winning
-    /// team its game reported (-1 until it does), its paths, and its frozen report: a bit per slot it holds frozen (not
-    /// yet fixed) and, for each bit set, lowest slot first, the frontier it froze that slot at.
+    /// team its game reported (-1 until it does), its paths, its frozen report: a bit per slot it holds frozen (not
+    /// yet fixed) and, for each bit set, lowest slot first, the frontier it froze that slot at; and how many frames its
+    /// game is behind the mesh frame clock (0 when level or ahead, before the start, and on a spectator).
     /// </summary>
     public sealed record MeshNodeStatus(ushort Node, uint Seq, byte State, sbyte WinningTeam, IReadOnlyList<MeshPathReport> Paths,
-        byte FrozenMask, IReadOnlyList<uint> FrozenFrontiers)
+        byte FrozenMask, IReadOnlyList<uint> FrozenFrontiers, ushort LagFrames = 0)
     {
         /// <summary>A record with no slot frozen.</summary>
         public MeshNodeStatus(ushort node, uint seq, byte state, sbyte winningTeam, IReadOnlyList<MeshPathReport> paths)
@@ -283,6 +284,7 @@ namespace OVS.Rollback.P2P
                     throw new ArgumentException($"{n.FrozenFrontiers.Count} frozen frontiers for a mask of {frozen} slots");
                 w.U8(n.FrozenMask);
                 foreach (var f in n.FrozenFrontiers) w.U32(f);
+                w.U16(n.LagFrames);
             }
             return w.ToArray();
         }
@@ -442,10 +444,11 @@ namespace OVS.Rollback.P2P
                 var frontiers = new uint[System.Numerics.BitOperations.PopCount(frozenMask)];
                 for (int f = 0; f < frontiers.Length; f++)
                     if (!r.U32(out frontiers[f])) return null;
-                nodes.Add(new MeshNodeStatus(node, seq, state, team, paths, frozenMask, frontiers));
+                if (!r.U16(out var lag)) return null;
+                nodes.Add(new MeshNodeStatus(node, seq, state, team, paths, frozenMask, frontiers, lag));
             }
-            // Nothing may follow the last record: a record of another layout (an older one without the frozen report,
-            // or one whose frontiers disagree with its mask) must not decode to a guess.
+            // Nothing may follow the last record: a record of another layout (an older one without the frozen report or
+            // without the lag, or one whose frontiers disagree with its mask) must not decode to a guess.
             if (!r.AtEnd) return null;
             return new MeshStatusMessage(hash, from, nodes);
         }

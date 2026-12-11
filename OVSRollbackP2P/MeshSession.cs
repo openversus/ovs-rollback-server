@@ -11,7 +11,8 @@ namespace OVS.Rollback.P2P
         long NegotiationMicros, long PunchDeadlineMicros, long VanishMicros,
         bool ParityMedian, long ParityWindowMicros, float PingAlpha,   // RiftCalculation.PingParitySource, PingParityMedianWindowMs, PingAlpha
         Func<int, int, int, short> ToldPing,     // (slowest ms, sum ms, pair count) -> the told value; the node passes PingParity.Told
-        Func<uint, uint, uint> Predict);         // (last word, frames since) -> word; the node passes InputPredictor.Predict with the grace setting
+        Func<uint, uint, uint> Predict,          // (last word, frames since) -> word; the node passes InputPredictor.Predict with the grace setting
+        long FrameMicros);                       // the match's frame time (0 or less: no ack compensation and no clock moves)
 
     public enum MeshMode
     {
@@ -21,7 +22,7 @@ namespace OVS.Rollback.P2P
         Mesh,
         /// <summary>The coordinator found an older node: host + forwarders, as today.</summary>
         Host,
-        /// <summary>Coordinator only: no P2P for this match (the node sends the existing fallback).</summary>
+        /// <summary>No P2P for this match: the coordinator's verdict (its node also sends the existing fallback), or its beacon saying so.</summary>
         Relay,
         /// <summary>Not the coordinator: the coordinator speaks no mesh, so it is an older host; forward to it as today.</summary>
         OlderHost
@@ -42,7 +43,8 @@ namespace OVS.Rollback.P2P
     public sealed class MeshSession
     {
         private const long StatusBeforeStartMicros = 250_000;
-        private const long StatusAfterStartMicros = 1_000_000;
+        /// <summary>After the start each send carries a new record of mine (a fresh seq, the current lag): a record newer than the one held is how the coordinator knows a node is still there.</summary>
+        private const long StatusAfterStartMicros = 250_000;
         /// <summary>While any slot is frozen here, the status table (which carries the frozen report) goes out this often.</summary>
         private const long StatusFrozenMicros = 100_000;
         private const long TimeRequestMicros = 250_000;
@@ -61,6 +63,23 @@ namespace OVS.Rollback.P2P
         private const int MaxStatusRecords = 16;
         private const int MaxStatusPaths = 16;
         private const int MaxSlots = 8;
+
+        /// <summary>
+        /// The clock follows the slowest sustainable pace: when every live player's game is more than this many frames
+        /// behind the frame clock, the coordinator moves the clock back by the smallest lag (less one). Up to about 10
+        /// frames the rift's ordinary range brings a game back gently; beyond that it would be sped up hard for seconds,
+        /// and moving the clock is kinder.
+        /// </summary>
+        private const int RebaseAboveFrames = 12;
+        private const long LagCheckMicros = 250_000;
+        /// <summary>
+        /// No move this soon after the last one. A lag report can predate its node's hearing of the last move by a beacon
+        /// trip plus a status interval plus a trip back, and the seq check cannot tell; a second of patience costs
+        /// nothing, a second move on a stale report overshoots the clock.
+        /// </summary>
+        private const long RebaseGuardMicros = 1_000_000;
+        /// <summary>A player whose newest record is older than this neither blocks nor triggers a move.</summary>
+        private const long LiveRecordMicros = 1_000_000;
 
         private sealed class Peer(ushort index, int teamSlots)
         {
@@ -125,6 +144,14 @@ namespace OVS.Rollback.P2P
         private long _slewFrom;
         private long _nextStatus, _nextTime, _nextBeacon, _nextHeartbeat;
 
+        // Lag: my game's, as the node reports it; per node, when a newer record of it last arrived (by any route); and on
+        // the coordinator the time of the last move and each player's record seq at that moment.
+        private int _localLag;
+        private readonly Dictionary<ushort, long> _recordArrived = [];
+        private long _lastRebaseAt = long.MinValue;
+        private readonly uint[] _seqAtRebase;
+        private long _nextLagCheck;
+
         // Leaving.
         private bool _left;
         private uint _leftFrame;
@@ -165,6 +192,7 @@ namespace OVS.Rollback.P2P
             Array.Fill(_lastNewFrame, long.MinValue);
             _waitingForFrames = new long[options.TeamSlots];
             Array.Fill(_waitingForFrames, long.MinValue);
+            _seqAtRebase = new uint[options.TeamSlots];
             _lastNow = nowMicros;
 
             foreach (var index in options.Players.Concat(options.Spectators).Distinct().Where(i => i != options.MyIndex).OrderBy(i => i))
@@ -181,13 +209,19 @@ namespace OVS.Rollback.P2P
 
         internal bool IsSpectator { get; }
 
-        /// <summary>Relay only on the coordinator; OlderHost only on the others. Once it leaves Deciding it never changes.</summary>
+        /// <summary>OlderHost only on the others. Once it leaves Deciding it never changes.</summary>
         public MeshMode Mode { get; private set; } = MeshMode.Deciding;
         public string ModeReason { get; private set; } = "Deciding.";
         public bool Started { get; private set; }
 
-        /// <summary>Frame 0 on this node's clock; after Started it moves at most 500 us per second.</summary>
+        /// <summary>
+        /// Frame 0 on this node's clock; after Started it moves at most 500 us per second, except in one step by exactly
+        /// the amount the coordinator moves the beacon's epoch (RebaseEpoch).
+        /// </summary>
         public long EpochLocalMicros { get; private set; }
+
+        /// <summary>The sum of every step the epoch has taken after the start (RebaseEpoch here, or a re-based beacon applied): never the slew.</summary>
+        public long EpochSteppedMicros { get; private set; }
 
         /// <summary>The one ping every game is told; -1: none yet.</summary>
         public short ToldPing { get; private set; } = -1;
@@ -195,8 +229,8 @@ namespace OVS.Rollback.P2P
         /// <summary>
         /// The frame this node's game must not run far past (uint.MaxValue: nothing to hold on): the lowest of the
         /// contiguous frontier of every other player slot that is not fixed, and the ack of my slot from every player
-        /// peer I have an open direct path to (a carried peer's ack never reaches me) whose slot is not fixed.
-        /// Before the start, and on a spectator's session, uint.MaxValue.
+        /// peer I have an open direct path to (a carried peer's ack never reaches me) whose slot is not fixed, advanced
+        /// by the frames one trip takes (CompensatedAck). Before the start, and on a spectator's session, uint.MaxValue.
         /// </summary>
         public uint HoldFrontier
         {
@@ -209,10 +243,27 @@ namespace OVS.Rollback.P2P
                     if (p == _mySlot || _log.IsFixed(p)) continue;
                     hold = Math.Min(hold, _log.Frontier(p));
                     var peer = _peerByIndex[p];
-                    if (peer.Open) hold = Math.Min(hold, peer.Acks[_mySlot]);
+                    if (peer.Open) hold = Math.Min(hold, CompensatedAck(peer));
                 }
                 return hold;
             }
+        }
+
+        internal uint CompensatedAck(ushort peer) => CompensatedAck(_peerByIndex[peer]);
+
+        /// <summary>
+        /// What the peer holds of my slot now, as best I can tell: an ack arrives one trip after it was sent, and the
+        /// peer has had a trip's worth of my frames since. So the ack plus half the lowest recent round trip to the peer,
+        /// in whole frames (rounded down, so it errs small), and never past my own slot's frontier. No round-trip sample
+        /// yet: the ack itself.
+        /// </summary>
+        private uint CompensatedAck(Peer peer)
+        {
+            uint ack = peer.Acks[_mySlot];
+            if (_o.FrameMicros <= 0 || !_clock.TryLowRttMicros(peer.Index, out var rtt)) return ack;
+            long ahead = rtt / 2 / _o.FrameMicros;
+            long mine = Math.Max(ack, _log.Frontier(_mySlot));
+            return (uint)Math.Min((long)ack + ahead, mine);
         }
 
         public bool AllPlayersFixed
@@ -358,6 +409,12 @@ namespace OVS.Rollback.P2P
             _recordDirty = true;
         }
 
+        /// <summary>
+        /// How many frames my game is behind the mesh frame clock (0 when level or ahead). Reported in my status record
+        /// after the start; a spectator, and any node before the start, reports 0 whatever is passed.
+        /// </summary>
+        public void LocalLag(int frames) => _localLag = Math.Clamp(frames, 0, ushort.MaxValue);
+
         /// <summary>Own slot, frames from 1; what is new goes out at once. Ignored after LocalLeft and on a spectator.</summary>
         public void LocalInputs(uint start, ReadOnlySpan<uint> words, long nowMicros)
         {
@@ -396,7 +453,7 @@ namespace OVS.Rollback.P2P
             switch (P2PProtocol.KindOf(datagram))
             {
                 case P2PMessageKind.MeshStatus:
-                    OnStatus(P2PProtocol.DecodeMeshStatus(datagram));
+                    OnStatus(P2PProtocol.DecodeMeshStatus(datagram), nowMicros);
                     break;
                 case P2PMessageKind.MeshBeacon:
                     OnBeacon(peer, P2PProtocol.DecodeMeshBeacon(datagram), nowMicros);
@@ -425,7 +482,7 @@ namespace OVS.Rollback.P2P
 
             if (nowMicros >= _nextStatus)
             {
-                UpdateMyRecord(nowMicros);
+                UpdateMyRecord(nowMicros, fresh: Started);
                 SendToOpen(BuildStatus());
                 _nextStatus = nowMicros + (AnyFrozen() ? StatusFrozenMicros : Started ? StatusAfterStartMicros : StatusBeforeStartMicros);
             }
@@ -478,16 +535,20 @@ namespace OVS.Rollback.P2P
 
         /// <summary>
         /// A status table: every record newer than the one held is kept, whoever sent the table (so the coordinator
-        /// learns of a node it has no path to). My own record is mine alone.
+        /// learns of a node it has no path to). My own record is mine alone. When a newer record arrives is kept: a
+        /// table repeats a vanished node's last record, so only a newer one says the node is still there.
         /// </summary>
-        private void OnStatus(MeshStatusMessage? m)
+        private void OnStatus(MeshStatusMessage? m, long nowMicros)
         {
             if (m == null || m.MatchHash != _o.MatchHash) return;
             foreach (var record in m.Nodes)
             {
                 if (record.Node == _o.MyIndex || !_peerByIndex.ContainsKey(record.Node)) continue;
                 if (!_table.TryGetValue(record.Node, out var held) || record.Seq > held.Seq)
+                {
                     _table[record.Node] = record;
+                    _recordArrived[record.Node] = nowMicros;
+                }
             }
         }
 
@@ -509,12 +570,23 @@ namespace OVS.Rollback.P2P
             {
                 if (b.Mode == MeshModes.Mesh) SetMode(MeshMode.Mesh, "The coordinator's beacon says mesh.");
                 else if (b.Mode == MeshModes.Host) SetMode(MeshMode.Host, "The coordinator's beacon says host.");
+                else if (b.Mode == MeshModes.Relay) SetMode(MeshMode.Relay, "The coordinator's beacon says relay.");
             }
             ToldPing = b.ToldPing == MeshBeaconMessage.NoPing ? (short)-1 : (short)Math.Min(b.ToldPing, (ushort)short.MaxValue);
             if (b.Started)
             {
+                // A started beacon whose epoch differs from the one held is a re-base: a started node moves its frame 0 by
+                // exactly that difference, at once. Slew compares the epoch with the clock estimate, and both have moved
+                // by the same amount, so it neither undoes nor repeats the step.
+                long previous = _beaconEpoch;
+                bool hadStarted = _beaconStarted;
                 _beaconStarted = true;
                 _beaconEpoch = b.EpochMicros;
+                if (Started && hadStarted && previous != b.EpochMicros)
+                {
+                    EpochLocalMicros += b.EpochMicros - previous;
+                    EpochSteppedMicros += b.EpochMicros - previous;
+                }
             }
             for (int slot = 0; slot < _o.TeamSlots; slot++)
             {
@@ -671,9 +743,10 @@ namespace OVS.Rollback.P2P
                 {
                     DetectVanished(nowMicros);
                     RunFreezeRounds(nowMicros);
+                    FollowTheSlowest(nowMicros);
                 }
             }
-            if (Mode is MeshMode.Mesh or MeshMode.Host) PublishBeaconIfChanged();
+            if (Mode is MeshMode.Mesh or MeshMode.Host or MeshMode.Relay) PublishBeaconIfChanged();
         }
 
         /// <summary>
@@ -761,6 +834,43 @@ namespace OVS.Rollback.P2P
             }
         }
 
+        /// <summary>
+        /// The frame clock follows the slowest sustainable pace of the match. Every live player (not fixed, not being
+        /// frozen, and a newer record of it arrived within the last second; my own lag counts as it stands) reports how
+        /// far its game is behind the clock; when there are at least two and the smallest lag is above RebaseAboveFrames,
+        /// the clock moves back by that lag less one. A record not newer than the one held at the last move may predate
+        /// it, so while any live player has only such a record nothing is decided. Checked every 250 ms, never within
+        /// RebaseGuardMicros (1 s) of the last move. A hold only one node had leaves the clock alone: the others' lag is near 0.
+        /// </summary>
+        private void FollowTheSlowest(long nowMicros)
+        {
+            if (nowMicros < _nextLagCheck) return;
+            _nextLagCheck = nowMicros + LagCheckMicros;
+            if (_o.FrameMicros <= 0) return;
+            if (_lastRebaseAt != long.MinValue && nowMicros - _lastRebaseAt < RebaseGuardMicros) return;
+
+            int live = 0, smallest = int.MaxValue;
+            foreach (var p in _o.Players)
+            {
+                if (_log.IsFixed(p) || (_freezeMask & (1 << p)) != 0) continue;
+                int lag;
+                if (p == _mySlot)
+                {
+                    lag = _localLag;
+                }
+                else
+                {
+                    if (!_table.TryGetValue(p, out var record) || !_recordArrived.TryGetValue(p, out var arrived)
+                        || nowMicros - arrived > LiveRecordMicros) continue;
+                    if (record.Seq <= _seqAtRebase[p]) return;
+                    lag = record.LagFrames;
+                }
+                live++;
+                smallest = Math.Min(smallest, lag);
+            }
+            if (live >= 2 && smallest > RebaseAboveFrames) RebaseEpoch((smallest - 1) * _o.FrameMicros, nowMicros);
+        }
+
         /// <summary>New contiguous frames of another slot: to the engine, and the slot is not silent.</summary>
         private void Accepted(int slot, uint start, uint[] words, long nowMicros)
         {
@@ -817,7 +927,7 @@ namespace OVS.Rollback.P2P
         /// <summary>A new generation whenever the content changes; it goes to every open path at once.</summary>
         private void PublishBeaconIfChanged()
         {
-            byte mode = Mode == MeshMode.Mesh ? MeshModes.Mesh : MeshModes.Host;
+            byte mode = Mode switch { MeshMode.Mesh => MeshModes.Mesh, MeshMode.Relay => MeshModes.Relay, _ => MeshModes.Host };
             ushort told = ToldPing < 0 ? MeshBeaconMessage.NoPing : (ushort)ToldPing;
             long epoch = _beaconStarted ? _beaconEpoch : 0;
             var finals = _finals.Select(f => new MeshFinal(f.Key, f.Value)).ToList();
@@ -828,6 +938,8 @@ namespace OVS.Rollback.P2P
             _beacon = new MeshBeaconMessage(_o.MatchHash, _o.MyIndex, (b?.Generation ?? 0) + 1, mode, _beaconStarted, epoch, told, _freezeMask, finals);
             _beaconDatagram = P2PProtocol.Encode(_beacon);
             SendToOpen(_beaconDatagram);
+            // The repeat follows the new beacon's interval (100 ms once a freeze is in it), not the one already scheduled.
+            _nextBeacon = Math.Min(_nextBeacon, _lastNow + BeaconInterval());
         }
 
         // ── Clock and start ──
@@ -858,7 +970,25 @@ namespace OVS.Rollback.P2P
             _recordDirty = true;
         }
 
-        /// <summary>After the start the epoch follows the clock estimate by at most 500 us per second, never in a step.</summary>
+        /// <summary>
+        /// The coordinator moves frame 0 later by <paramref name="laterByMicros"/>: its own epoch at once, and every other
+        /// node's when the new beacon (sent at once) reaches it. For games that are behind the frame clock (FollowTheSlowest),
+        /// so they go on from where they are. Ignored on any other node, before the start, and for an amount not above 0.
+        /// </summary>
+        public void RebaseEpoch(long laterByMicros, long nowMicros)
+        {
+            if (!_isCoordinator || !Started || laterByMicros <= 0) return;
+            _lastNow = nowMicros;
+            _beaconEpoch += laterByMicros;
+            EpochLocalMicros += laterByMicros;
+            EpochSteppedMicros += laterByMicros;
+            _lastRebaseAt = nowMicros;
+            foreach (var p in _o.Players)
+                _seqAtRebase[p] = _table.TryGetValue(p, out var record) ? record.Seq : 0;
+            PublishBeaconIfChanged();
+        }
+
+        /// <summary>After the start the epoch follows the clock estimate by at most 500 us per second, never in a step (RebaseEpoch aside).</summary>
         private void Slew(long nowMicros)
         {
             if (!Started || _isCoordinator) return;
@@ -919,7 +1049,8 @@ namespace OVS.Rollback.P2P
             _beacon != null && _beacon.FreezeMask != 0 ? BeaconFreezeMicros
             : Started ? BeaconAfterStartMicros : BeaconBeforeStartMicros;
 
-        private void UpdateMyRecord(long nowMicros)
+        /// <summary>A new record (seq + 1) when anything in it changed, or always when <paramref name="fresh"/>.</summary>
+        private void UpdateMyRecord(long nowMicros, bool fresh = false)
         {
             _recordDirty = false;
             byte state = 0;
@@ -949,10 +1080,12 @@ namespace OVS.Rollback.P2P
                 frozenFrontiers.Add(_log.Frontier(s));
             }
 
+            ushort lag = Started && !IsSpectator ? (ushort)_localLag : (ushort)0;
+
             var old = _myRecord;
-            if (old.Seq > 0 && old.State == state && old.WinningTeam == _winningTeam && old.Paths.SequenceEqual(paths)
-                && old.FrozenMask == frozenMask && old.FrozenFrontiers.SequenceEqual(frozenFrontiers)) return;
-            _myRecord = new MeshNodeStatus(_o.MyIndex, old.Seq + 1, state, _winningTeam, paths, frozenMask, frozenFrontiers);
+            if (!fresh && old.Seq > 0 && old.State == state && old.WinningTeam == _winningTeam && old.Paths.SequenceEqual(paths)
+                && old.FrozenMask == frozenMask && old.FrozenFrontiers.SequenceEqual(frozenFrontiers) && old.LagFrames == lag) return;
+            _myRecord = new MeshNodeStatus(_o.MyIndex, old.Seq + 1, state, _winningTeam, paths, frozenMask, frozenFrontiers, lag);
             _table[_o.MyIndex] = _myRecord;
         }
 
@@ -974,7 +1107,7 @@ namespace OVS.Rollback.P2P
             return P2PProtocol.Encode(new MeshStatusMessage(_o.MatchHash, _o.MyIndex, records));
         }
 
-        private static int RecordBytes(MeshNodeStatus r) => 2 + 4 + 1 + 1 + 1 + 5 * r.Paths.Count + 1 + 4 * r.FrozenFrontiers.Count;
+        private static int RecordBytes(MeshNodeStatus r) => 2 + 4 + 1 + 1 + 1 + 5 * r.Paths.Count + 1 + 4 * r.FrozenFrontiers.Count + 2;
 
         private byte[] BuildTimeRequest(long nowMicros)
         {

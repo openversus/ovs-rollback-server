@@ -249,9 +249,62 @@ namespace OVS.Rollback.Core
             if (MeshStateFor(matchId) is { } mesh) mesh.ToldPing = ping;
         }
 
-        /// <summary>How long the hold has been at its cap (HoldMaxRift), in seconds; 0 when it is not.</summary>
-        public double MeshFullStopSeconds(string matchId)
-            => MeshStateFor(matchId) is { } mesh ? mesh.FullStopSeconds(Stopwatch.GetTimestamp()) : 0.0;
+        /// <summary>
+        /// How long the hold has been engaged for the local game without a break (its own term, gap - HoldFrames, 1 or
+        /// more on every tick since), in seconds; 0 when it is not engaged.
+        /// </summary>
+        public double MeshHeldSeconds(string matchId)
+            => MeshStateFor(matchId) is { } mesh ? mesh.HeldSeconds(Stopwatch.GetTimestamp()) : 0.0;
+
+        /// <summary>
+        /// How many frames the local game's reported frame has advanced since the hold became engaged (the stretch
+        /// MeshHeldSeconds counts); 0 when it is not engaged.
+        /// </summary>
+        public int MeshHeldFrames(string matchId)
+            => MeshStateFor(matchId) is { } mesh ? mesh.HeldFrames() : 0;
+
+        /// <summary>
+        /// How many frames the local game is behind the mesh frame clock: the clock's current frame minus the game's last
+        /// reported frame, never negative; 0 before the start and for a spectator.
+        /// </summary>
+        public int MeshLagFrames(string matchId)
+        {
+            if (!_matches.TryGetValue(matchId, out var match) || match.Mesh is not { } mesh) return 0;
+            if (mesh.LocalIsSpectator || !mesh.Started || !match.IsTickRunning) return 0;
+            if (FindMeshLocal(match, mesh) is not { } local) return 0;
+            uint clientFrame;
+            lock (local.Lock) clientFrame = local.LastClientFrame;
+            uint clock = match.CurrentFrame;
+            return clock > clientFrame ? (int)Math.Min(clock - clientFrame, int.MaxValue) : 0;
+        }
+
+        // The Kick reason sent when a mesh match is given up. The game knows two values: 2 (desync, with a frame) and
+        // 1, NotAllPlayersConnectedInTime; a player that can no longer be heard from is the closer of the two.
+        private const ushort MeshAbandonKickReason = 1;
+
+        /// <summary>
+        /// Gives up a mesh match: the local game is sent a Kick (the match is over for it) and marked disconnected, so
+        /// the tick sends it nothing more and the all-disconnected cleanup ends the match (MeshLocalGone). The caller
+        /// must stop delivering the game's datagrams first: an Input marks the player connected again.
+        /// </summary>
+        public void AbandonMesh(string matchId)
+        {
+            if (!_matches.TryGetValue(matchId, out var match) || match.Mesh is not { } mesh) return;
+            if (FindMeshLocal(match, mesh) is not { } local) return;
+            uint clientFrame;
+            lock (local.Lock) clientFrame = local.LastClientFrame;
+            // Sent before the player is marked: SendServerMessage sends nothing to a disconnected player.
+            SendServerMessage(match, local, ServerMessageType.Kick, new KickPayload { Reason = MeshAbandonKickReason, Param1 = clientFrame });
+            lock (local.Lock) local.Disconnected = true;
+            _logger.LogWarning("Mesh match {MatchId}: given up; the local game was sent a Kick at its frame {Frame}", matchId, clientFrame);
+        }
+
+        private static PlayerInfo? FindMeshLocal(MatchState match, MeshMatchState mesh)
+        {
+            foreach (var kvp in match.Players)
+                if (IsMeshLocal(mesh, kvp.Value)) return kvp.Value;
+            return null;
+        }
 
         /// <summary>The largest gap (game frame minus frontier) since the last call; 0: none.</summary>
         public uint MeshLargestGap(string matchId)
@@ -1002,9 +1055,22 @@ namespace OVS.Rollback.Core
                 }
             }
             else
-            if (match.ActualPlayers >= match.MaxPlayers - match.NumSpectators - match.NumBots)
             {
-                StartPingPhase(match);
+                // An engine hosted by a node does not wait for spectators (its node serves without one it cannot reach);
+                // the relay waits for every configured one, as it always has (MatchStart.PlayersToWaitFor).
+                bool hostedByNode = !_ownsReceiveLoop;
+                if (match.ActualPlayers >= MatchStart.PlayersToWaitFor(hostedByNode, match.MaxPlayers, match.TeamSlotCount, match.NumSpectators, match.NumBots))
+                {
+                    StartPingPhase(match);
+                }
+                // A spectator that connects after the players' configuration went out gets it now; its ReadyToStartMatch
+                // is then answered with StartGame as anyone's.
+                if (hostedByNode && newPlayer.IsSpectator && match.PlayersConfigurationBroadcast)
+                {
+                    _logger.LogInformation("Match {MatchId}: a spectator connected after the players' configuration was sent; sending it to the spectator",
+                        match.MatchId);
+                    SendServerMessage(match, newPlayer, ServerMessageType.PlayersConfigurationData, PlayersConfigurationPayload(match));
+                }
             }
 
             return newPlayer;
@@ -1105,19 +1171,6 @@ namespace OVS.Rollback.Core
                 return;
             }
 
-            //ReadOnlySpan<ushort> mapping = [0, 256, 513, 769];
-            ReadOnlySpan<ushort> mapping = [0, 255, 512, 768, 1024, 1280, 1536, 1792];
-            //int count = match.Players.Count;
-
-            //ushort[] mappingArray = new ushort[match.Players.Count];
-            //for (int i = 0; i < match.Players.Count; i++)
-            //{
-            //    mappingArray[i] = (ushort)((i % 4) * 256);
-            //}
-            //ReadOnlySpan<ushort> mapping = mappingArray;
-
-            //foreach (var _ in match.Players) count++;
-
             foreach (var kvp in match.Players)
             {
                 var player = kvp.Value;
@@ -1126,24 +1179,32 @@ namespace OVS.Rollback.Core
                     continue;
                 }
 
-                // Note: the serializer ignores ConfigValues and writes its own
-                // PlayerConfigValues table for TeamSlotCount slots — this list
-                // only documents intent.
-                var configValues = new List<ushort>(match.TeamSlotCount);
-                for (int i = 0; i < match.TeamSlotCount; i++)
-                {
-                    configValues.Add(mapping[i % mapping.Length]);
-                }
-
-                var payload = new PlayersConfigurationDataPayload {
-                    // Team-side participant count (humans + bots, no spectators).
-                    // match.Players.Count is the live connection count: +1 per
-                    // spectator, -1 per bot — both wrong for the wire.
-                    NumPlayers = (byte)match.TeamSlotCount,
-                    ConfigValues = configValues
-                };
-                SendServerMessage(match, player, ServerMessageType.PlayersConfigurationData, payload);
+                SendServerMessage(match, player, ServerMessageType.PlayersConfigurationData, PlayersConfigurationPayload(match));
             }
+        }
+
+        /// <summary>The PlayersConfigurationData payload of a match: the same for every recipient.</summary>
+        private static PlayersConfigurationDataPayload PlayersConfigurationPayload(MatchState match)
+        {
+            //ReadOnlySpan<ushort> mapping = [0, 256, 513, 769];
+            ReadOnlySpan<ushort> mapping = [0, 255, 512, 768, 1024, 1280, 1536, 1792];
+
+            // Note: the serializer ignores ConfigValues and writes its own
+            // PlayerConfigValues table for TeamSlotCount slots — this list
+            // only documents intent.
+            var configValues = new List<ushort>(match.TeamSlotCount);
+            for (int i = 0; i < match.TeamSlotCount; i++)
+            {
+                configValues.Add(mapping[i % mapping.Length]);
+            }
+
+            return new PlayersConfigurationDataPayload {
+                // Team-side participant count (humans + bots, no spectators).
+                // match.Players.Count is the live connection count: +1 per
+                // spectator, -1 per bot — both wrong for the wire.
+                NumPlayers = (byte)match.TeamSlotCount,
+                ConfigValues = configValues
+            };
         }
 
         // ═══════════════════════════════════════════
@@ -1335,6 +1396,14 @@ namespace OVS.Rollback.Core
 
             if (allReady)
             {
+                // A node-hosted engine whose match is already running: the Ready is a late one (a spectator that joined
+                // after the start), and only that game is started; the others are already playing.
+                if (!MatchStart.StartGameToEveryone(!_ownsReceiveLoop, match.IsTickRunning))
+                {
+                    SendServerMessage(match, player, ServerMessageType.StartGame, null);
+                    return;
+                }
+
                 foreach (var kvp in match.Players)
                 {
                     SendServerMessage(match, kvp.Value, ServerMessageType.StartGame, null);
@@ -2213,7 +2282,9 @@ namespace OVS.Rollback.Core
                 if (match.BotIndices.Contains(i)) continue;
                 if (match.Inputs[i].Count < gameConfig.MinimumInputFrames) { needMore = true; break; }
             }
-            if (needMore)
+            // Mesh mode: a start gate only (MeshMatchState.SendStartGameOnly). Another player's slot is never predicted,
+            // so the cleanup below can prune a dead player's slot under the minimum mid-match.
+            if (mesh is not null ? mesh.SendStartGameOnly(!needMore) : needMore)
             {
                 for (int p = 0; p < ws.PlayerCount; p++)
                     SendServerMessage(match, ws.PlayerSnapshot[p].Value,
@@ -2271,18 +2342,18 @@ namespace OVS.Rollback.Core
                     reportedRift = recipient.ReportedRift;  // clamped, and after the algorithm's report step
                 }
 
-                // Mesh mode: the hold. A player's game more than HoldFrames past the frontier is told at least the excess,
-                // up to HoldMaxRift. Only the value sent changes; the rift algorithm's own state does not. A spectator's
-                // game is not held (it paces itself).
+                // Mesh mode: the hold. A player's game more than HoldFrames past the frontier is told at least a rift that
+                // ramps from 16 with the excess, up to HoldMaxRift (never above 49). Only the value sent changes; the rift algorithm's own state does not. A spectator's
+                // game is not held (it paces itself). While the hold is engaged its own slot is not predicted (MeshHold.For).
+                bool meshHeld = false;
                 if (mesh is not null && !recipient.IsSpectator && !mesh.LocalIsSpectator)
                 {
                     var options = mesh.Options;
                     uint frontier = mesh.HoldFrontier;
                     reportedRift = MeshHold.Apply(reportedRift, lastClientFrame, frontier, options.HoldFrames, options.HoldMaxRift);
                     mesh.ObserveGap(MeshHold.Gap(lastClientFrame, frontier));
-                    mesh.ObserveFullStop(
-                        MeshHold.HoldRift(lastClientFrame, frontier, options.HoldFrames) >= options.HoldMaxRift,
-                        Stopwatch.GetTimestamp());
+                    meshHeld = MeshHold.Engaged(lastClientFrame, frontier, options.HoldFrames);
+                    mesh.ObserveHeld(meshHeld, Stopwatch.GetTimestamp(), lastClientFrame);
                 }
 
                 ushort numPredictedOverrides = 0;
@@ -2304,7 +2375,8 @@ namespace OVS.Rollback.Core
                         recipient.MissedInputs.TryGetValue((uint)idx, out uint missedCount);
                         bool hasNext = inputMap.TryGetValue(nextFrame, out uint firstInput);
 
-                        switch (MeshHold.For(idx == ownSlot, hasNext, missedCount, gameConfig.MissToleranceFrames))
+                        bool isOwn = idx == ownSlot;
+                        switch (MeshHold.For(isOwn, hasNext, missedCount, gameConfig.MissToleranceFrames, meshHeld))
                         {
                             case MeshHold.SlotAction.Send:
                             {
@@ -2327,8 +2399,10 @@ namespace OVS.Rollback.Core
                             case MeshHold.SlotAction.Resend:
                             {
                                 ws.Payload.StartFrame[idx] = lastAck;
-                                // Saturating: another player's slot can wait here for the whole match.
-                                if (missedCount < uint.MaxValue) recipient.MissedInputs[(uint)idx] = missedCount + 1;
+                                // Saturating: another player's slot can wait here for the whole match. The own slot's
+                                // misses are not counted while its game is held.
+                                if (missedCount < uint.MaxValue && MeshHold.CountsMiss(isOwn, meshHeld))
+                                    recipient.MissedInputs[(uint)idx] = missedCount + 1;
                                 inputMap.TryGetValue(lastAck, out uint lastVal);
                                 ws.Payload.InputPerFrame[idx].Add(lastVal);
                                 ws.Payload.NumFrames[idx] = 1;

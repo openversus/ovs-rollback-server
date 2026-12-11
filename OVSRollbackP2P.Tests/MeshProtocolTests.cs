@@ -25,12 +25,14 @@ public class MeshProtocolTests
     [
         ["status-empty", new MeshStatusMessage(Hash, 3, [])],
         ["status-frozen", new MeshStatusMessage(Hash, 2, [Node(0, 1), Frozen(Node(1, 2), 0b1010_0100, [5u, 600u, uint.MaxValue]), Node(2, 0)])],
+        ["status-lag", new MeshStatusMessage(Hash, 2, [Node(0, 1) with { LagFrames = 65535 }, Frozen(Node(1, 2), 0b0000_0001, [9u]) with { LagFrames = 40 }, Node(2, 0)])],
         ["status-full", new MeshStatusMessage(ulong.MaxValue, 8888,
             Enumerable.Range(0, 15).Select(i => Node(Index(i), 2, i == 0 ? (sbyte)-1 : i == 1 ? (sbyte)1 : (sbyte)0))
                 .Append(Node(65535, 16, 1)).ToList())],
         ["beacon", new MeshBeaconMessage(Hash, 2, uint.MaxValue, MeshModes.Mesh, true, long.MinValue + 1, MeshBeaconMessage.NoPing, 0xA5,
             Enumerable.Range(0, 8).Select(i => new MeshFinal((byte)i, (uint)(i * 100_003 + 1))).ToList())],
         ["beacon-minimal", new MeshBeaconMessage(1, 0, 0, MeshModes.Deciding, false, long.MaxValue, 160, 0, [])],
+        ["beacon-relay", new MeshBeaconMessage(Hash, 0, 1, MeshModes.Relay, false, 0, MeshBeaconMessage.NoPing, 0, [])],
         ["inputs", new MeshInputsMessage(Hash, 1, [0u, 1u, 12345u, uint.MaxValue], 0x0F,
             [new MeshRun(0, 0, 1, Values(1, 42)), new MeshRun(3, 0x80, uint.MaxValue - 29, Values(30, 0xDEAD0000))])],
         ["time", new MeshTimeMessage(Hash, 4, true, long.MinValue, -1, long.MaxValue, true, -123_456_789_012L)],
@@ -78,6 +80,15 @@ public class MeshProtocolTests
         Assert.Equal(12, (byte)P2PMessageKind.MeshLeave);
     }
 
+    [Fact]
+    public void The_beacon_modes_are_0_to_3()
+    {
+        Assert.Equal(0, MeshModes.Deciding);
+        Assert.Equal(1, MeshModes.Mesh);
+        Assert.Equal(2, MeshModes.Host);
+        Assert.Equal(3, MeshModes.Relay);
+    }
+
     [Theory]
     [MemberData(nameof(Samples))]
     public void Each_message_round_trips(string name, object m)
@@ -110,6 +121,7 @@ public class MeshProtocolTests
                     }
                     Assert.Equal(s.Nodes[i].FrozenMask, b.Nodes[i].FrozenMask);
                     Assert.Equal(s.Nodes[i].FrozenFrontiers, b.Nodes[i].FrozenFrontiers);
+                    Assert.Equal(s.Nodes[i].LagFrames, b.Nodes[i].LagFrames);
                 }
                 break;
             }
@@ -237,13 +249,13 @@ public class MeshProtocolTests
         const int afterFrom = P2PProtocol.HeaderLength + 8 + 2;
 
         var nodes = P2PProtocol.Encode(new MeshStatusMessage(Hash, 0, Enumerable.Range(0, 16).Select(i => Node(Index(i), 0)).ToList()));
-        var nodesOver = nodes.Concat(new byte[] { 1, 0, 2, 0, 0, 0, 1, 0xFF, 0, 0 }).ToArray();
+        var nodesOver = nodes.Concat(new byte[] { 1, 0, 2, 0, 0, 0, 1, 0xFF, 0, 0, 0, 0 }).ToArray();
         nodesOver[afterFrom] = 17;
         yield return ["status nodes", nodes, nodesOver];
 
         var paths = P2PProtocol.Encode(new MeshStatusMessage(Hash, 0, [Node(0, 16)]));
-        // The 17th path goes before the record's last byte, its frozen mask (0).
-        var pathsOver = paths[..^1].Concat(new byte[] { 9, 0, 1, 20, 0, 0 }).ToArray();
+        // The 17th path goes before the record's last three bytes, its frozen mask (0) and its lag (0).
+        var pathsOver = paths[..^3].Concat(new byte[] { 9, 0, 1, 20, 0, 0, 0, 0 }).ToArray();
         pathsOver[afterFrom + 1 + 2 + 4 + 1 + 1] = 17;
         yield return ["status paths", paths, pathsOver];
 
@@ -280,7 +292,7 @@ public class MeshProtocolTests
     [Fact]
     public void A_message_over_a_datagram_makes_Encode_throw()
     {
-        // 16 records of 16 paths each: 19 + 16 * (10 + 16 * 5) = 1459 bytes with the header, over 1024.
+        // 16 records of 16 paths each: 19 + 16 * (12 + 16 * 5) = 1491 bytes with the header, over 1024.
         var m = new MeshStatusMessage(Hash, 0, Enumerable.Range(0, 16).Select(i => Node(Index(i), 16)).ToList());
         Assert.Throws<InvalidOperationException>(() => P2PProtocol.Encode(m));
     }
@@ -310,7 +322,7 @@ public class MeshProtocolTests
         Assert.Throws<ArgumentException>(() => P2PProtocol.Encode(new MeshStatusMessage(Hash, 1, [Frozen(Node(1, 0), 0b0111, [1u, 2u])])));
 
         var bytes = P2PProtocol.Encode(new MeshStatusMessage(Hash, 1, [Frozen(Node(1, 2), 0b0111, [1u, 2u, 3u])]));
-        int maskAt = bytes.Length - 1 - 3 * 4;
+        int maskAt = bytes.Length - 2 - 1 - 3 * 4;
         Assert.Equal(0b0111, bytes[maskAt]);
 
         var fewer = (byte[])bytes.Clone();
@@ -322,20 +334,88 @@ public class MeshProtocolTests
     }
 
     [Fact]
+    public void A_lag_round_trips_at_0_and_65535()
+    {
+        foreach (ushort lag in new ushort[] { 0, 65535 })
+        {
+            var back = P2PProtocol.DecodeMeshStatus(P2PProtocol.Encode(new MeshStatusMessage(Hash, 1,
+                [Frozen(Node(1, 2), 0b0101, [3u, 4u]) with { LagFrames = lag }, Node(2, 1) with { LagFrames = lag }])))!;
+            Assert.All(back.Nodes, n => Assert.Equal(lag, n.LagFrames));
+            Assert.Equal([3u, 4u], back.Nodes[0].FrozenFrontiers);
+        }
+    }
+
+    /// <summary>The table as an older layout wrote it: each record without its last <paramref name="dropped"/> bytes.</summary>
+    private static byte[] OlderLayout(IReadOnlyList<MeshNodeStatus> nodes, int dropped)
+    {
+        const int afterCount = P2PProtocol.HeaderLength + 8 + 2 + 1;
+        var current = P2PProtocol.Encode(new MeshStatusMessage(Hash, 1, nodes));
+        var older = current[..afterCount].ToList();
+        int at = afterCount;
+        foreach (var n in nodes)
+        {
+            int bytes = 2 + 4 + 1 + 1 + 1 + 5 * n.Paths.Count + 1 + 4 * n.FrozenFrontiers.Count + 2;
+            older.AddRange(current.Skip(at).Take(bytes - dropped));
+            at += bytes;
+        }
+        Assert.Equal(current.Length, at);
+        return older.ToArray();
+    }
+
+    [Fact]
     public void A_record_of_the_older_layout_decodes_to_null()
     {
-        // The layout before the frozen report: the same records without their last byte (a mask of 0).
+        // Two older layouts: before the lag (the records without their last two bytes) and before the frozen report too
+        // (without their last three, a mask of 0 and a lag of 0).
         foreach (int records in new[] { 1, 2, 3 })
         {
             var nodes = Enumerable.Range(0, records).Select(i => Node((ushort)i, 2)).ToList();
-            var current = P2PProtocol.Encode(new MeshStatusMessage(Hash, 1, nodes));
-            int recordBytes = 2 + 4 + 1 + 1 + 1 + 2 * 5;
-            var older = current[..(P2PProtocol.HeaderLength + 8 + 2 + 1)].ToList();
-            for (int i = 0; i < records; i++)
-                older.AddRange(current.Skip(P2PProtocol.HeaderLength + 8 + 2 + 1 + i * (recordBytes + 1)).Take(recordBytes));
-            Assert.NotNull(P2PProtocol.DecodeMeshStatus(current));
-            Assert.Null(P2PProtocol.DecodeMeshStatus(older.ToArray()));
+            Assert.NotNull(P2PProtocol.DecodeMeshStatus(P2PProtocol.Encode(new MeshStatusMessage(Hash, 1, nodes))));
+            Assert.Null(P2PProtocol.DecodeMeshStatus(OlderLayout(nodes, 2)));
+            Assert.Null(P2PProtocol.DecodeMeshStatus(OlderLayout(nodes, 3)));
         }
+    }
+
+    [Fact]
+    public void Tables_of_the_layout_before_the_lag_decode_to_null_over_a_sweep()
+    {
+        // Tables as a node of the layout before the lag sends them: seqs below 8888, few paths, some slots frozen. The
+        // second record onward is read two bytes out of step, its node index taken from the low half of its seq, which
+        // for a seq from 8 to 8887 is neither a slot nor a spectator. (Not a guarantee for any seq: with seqs over the
+        // whole u32 range a few tables in 20,000 decode, so this rests on the layout checks.)
+        var (tested, decoded, firstRound, firstCount) = OlderLayoutSweep(smallSeqs: true);
+        Assert.True(tested > 15_000, $"only {tested} tables were tested");
+        Assert.True(decoded == 0, $"{decoded} of {tested} tables decoded, the first at round {firstRound} ({firstCount} records)");
+    }
+
+    private static (int Tested, int Decoded, int FirstRound, int FirstCount) OlderLayoutSweep(bool smallSeqs)
+    {
+        var rng = new Random(20261210);
+        int tested = 0, decoded = 0, firstRound = -1, firstCount = 0;
+        for (int round = 0; round < 20_000; round++)
+        {
+            int count = rng.Next(1, 17);
+            var nodes = new List<MeshNodeStatus>();
+            for (int i = 0; i < count; i++)
+            {
+                int pathCount = rng.Next(0, 5);
+                var paths = Enumerable.Range(0, pathCount).Select(_ => new MeshPathReport(
+                    (ushort)(rng.Next(2) == 0 ? rng.Next(0, 8) : P2PProtocol.FirstSpectatorIndex + rng.Next(0, 8)),
+                    rng.Next(4) == 0 ? MeshPathStates.Failed : MeshPathStates.Open,
+                    rng.Next(3) == 0 ? MeshBeaconMessage.NoPing : (ushort)rng.Next(0, 400))).ToList();
+                byte mask = rng.Next(3) == 0 ? (byte)rng.Next(1, 256) : (byte)0;
+                var frontiers = Enumerable.Range(0, System.Numerics.BitOperations.PopCount(mask)).Select(_ => (uint)rng.Next(0, 20_000)).ToArray();
+                var state = (byte)(rng.Next(0, 32) & (MeshState.GameConnected | MeshState.GameReady | MeshState.ModeSeen | MeshState.Started | MeshState.GameLeft));
+                // Small seqs and any u32 alike: a record read out of step takes the next record's seq for its node index.
+                uint seq = smallSeqs ? (uint)rng.Next(0, 8_888) : (uint)rng.NextInt64(0, 1L << 32);
+                nodes.Add(new MeshNodeStatus(Index(i), seq, state, (sbyte)rng.Next(-1, 2), paths, mask, frontiers));
+            }
+            if (nodes.Sum(n => 12 + 5 * n.Paths.Count + 4 * n.FrozenFrontiers.Count) + 19 > P2PProtocol.MaxDatagram) continue;
+            tested++;
+            if (P2PProtocol.DecodeMeshStatus(OlderLayout(nodes, 2)) is null) continue;
+            if (decoded++ == 0) (firstRound, firstCount) = (round, count);
+        }
+        return (tested, decoded, firstRound, firstCount);
     }
 
     [Fact]

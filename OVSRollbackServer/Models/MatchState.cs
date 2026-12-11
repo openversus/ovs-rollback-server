@@ -160,6 +160,9 @@ namespace OVS.Rollback.Models
         public bool TryBroadcastPlayersConfiguration() =>
             Interlocked.CompareExchange(ref _playersConfigurationBroadcast, 1, 0) == 0;
 
+        /// <summary>PlayersConfiguration has been broadcast (TryBroadcastPlayersConfiguration has returned true once).</summary>
+        public bool PlayersConfigurationBroadcast => Volatile.Read(ref _playersConfigurationBroadcast) == 1;
+
         // ── Tick loop control ──
         private int _tickRunning;
         public bool IsTickRunning => Volatile.Read(ref _tickRunning) == 1;

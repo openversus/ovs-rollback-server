@@ -105,7 +105,7 @@ public class NodeLockdownTests
     [InlineData("Node", "MeshNegotiationSeconds", NodeScope.Fairness)]
     [InlineData("Node", "MeshHoldFrames", NodeScope.Fairness)]
     [InlineData("Node", "MeshHoldMaxRift", NodeScope.Fairness)]
-    [InlineData("Node", "MeshVanishMilliseconds", NodeScope.Fairness)]
+    [InlineData("Node", "MeshVanishFrames", NodeScope.Fairness)]
     [InlineData("Node", "MeshHoldAbandonSeconds", NodeScope.Fairness)]
     [InlineData("Node", "InputRecordDirectory", NodeScope.Player)]
     public void The_confirmed_list_is_what_the_attributes_say(string section, string setting, NodeScope scope)

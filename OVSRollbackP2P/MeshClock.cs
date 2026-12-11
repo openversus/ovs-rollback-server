@@ -61,6 +61,19 @@ namespace OVS.Rollback.P2P
         }
 
         /// <summary>
+        /// The lowest round trip of the last 16 samples (the one the offset comes from), in microseconds: an estimate that
+        /// errs small, for a reader that must not overshoot.
+        /// </summary>
+        public bool TryLowRttMicros(ushort peer, out long rttMicros)
+        {
+            rttMicros = 0;
+            if (!_peers.TryGetValue(peer, out var p) || p.Recent.Count == 0) return false;
+            rttMicros = long.MaxValue;
+            foreach (var (_, rtt) in p.Recent) rttMicros = Math.Min(rttMicros, rtt);
+            return true;
+        }
+
+        /// <summary>
         /// The round trip to report for the told ping, in ms: the (lower) median of the samples taken in the last
         /// windowMicros (the newest one when the window holds none), or the pingAlpha-weighted running average when
         /// not median.

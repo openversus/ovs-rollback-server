@@ -323,7 +323,7 @@ namespace OVS.Rollback.Configuration
             Node.MeshNegotiationSeconds = GetEnvInt("Node__MeshNegotiationSeconds", Node.MeshNegotiationSeconds);
             Node.MeshHoldFrames = GetEnvInt("Node__MeshHoldFrames", Node.MeshHoldFrames);
             Node.MeshHoldMaxRift = GetEnvFloat("Node__MeshHoldMaxRift", Node.MeshHoldMaxRift);
-            Node.MeshVanishMilliseconds = GetEnvInt("Node__MeshVanishMilliseconds", Node.MeshVanishMilliseconds);
+            Node.MeshVanishFrames = GetEnvInt("Node__MeshVanishFrames", Node.MeshVanishFrames);
             Node.MeshHoldAbandonSeconds = GetEnvInt("Node__MeshHoldAbandonSeconds", Node.MeshHoldAbandonSeconds);
             Node.InputRecordDirectory = GetEnvString("Node__InputRecordDirectory", Node.InputRecordDirectory) ?? "";
             Server.VerboseLogging = GetEnvBool("Server__VerboseLogging", Server.VerboseLogging);
@@ -574,13 +574,27 @@ namespace OVS.Rollback.Configuration
         /// <summary>Frames past the hold frontier before the game is slowed.</summary>
         [NodeScope(NodeScope.Fairness)]
         public int MeshHoldFrames { get; set; } = 8;
-        /// <summary>The largest rift the hold reports to the game.</summary>
+        /// <summary>
+        /// The largest rift the hold reports to the game. Never more than 49, whatever this says: above 50 the game
+        /// disconnects. At 45 the game runs at about an eighth of the match's rate.
+        /// </summary>
         [NodeScope(NodeScope.Fairness)]
-        public float MeshHoldMaxRift { get; set; } = 20.0f;
-        /// <summary>Milliseconds of silence from a player before the coordinator freezes that player's slot.</summary>
+        public float MeshHoldMaxRift { get; set; } = 45.0f;
+        /// <summary>
+        /// Frames of the match's own clock a player may be silent before the coordinator freezes its slot (90 is 1.5 s at
+        /// 60 Hz, 1.36 s at 66, 1.25 s at 72). Counted in frames because the limit it guards is in frames: a held game is
+        /// slowed, never stopped, and a game disconnects when an input it assumed 30 or more frames back turns out
+        /// different. The hold reaches its cap about 30 frames into a silence, at a gap near 14; from there the game
+        /// advances about 0.13 frames per frame (an eighth of the match's rate). So 90 frames of silence plus the short
+        /// round that follows (about 0.3 s, 18 to 22 frames) leaves it about 24 frames past the silent player, inside the
+        /// limit of 30. A longer limit risks disconnecting everyone who waited.
+        /// </summary>
         [NodeScope(NodeScope.Fairness)]
-        public int MeshVanishMilliseconds { get; set; } = 2000;
-        /// <summary>Seconds of full stop after which the node stops answering its game.</summary>
+        public int MeshVanishFrames { get; set; } = 90;
+        /// <summary>
+        /// Seconds the node's game has been held without a break (the hold engaged on every tick) after which the node
+        /// gives up: it tells the game the match is over and stops answering it.
+        /// </summary>
         [NodeScope(NodeScope.Fairness)]
         public int MeshHoldAbandonSeconds { get; set; } = 10;
         /// <summary>

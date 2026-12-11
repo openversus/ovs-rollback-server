@@ -62,6 +62,8 @@ namespace OVS.Rollback.Node
             public bool TargetIsRelay;
             public IPEndPoint? Relay;
             public Task<IPEndPoint?>? RelayLookup;
+            /// <summary>FallBack has run: the match is on the relay (or waits for the server to name it) and stays there.</summary>
+            public bool FellBack;
             public IPEndPoint? PublicEndPoint;
             public TimeSpan NextRegister;
             public TimeSpan LastGame = now;
@@ -78,6 +80,8 @@ namespace OVS.Rollback.Node
             public bool Eligible;
             /// <summary>Null when the match is not eligible, after a verdict other than Mesh (the coordinator keeps it for Host), or before a spectator's index is known.</summary>
             public MeshSession? Mesh;
+            /// <summary>Set when the node fell back on a Relay verdict: until then the session only ticks and sends (its Relay beacon repeats for a node that missed it), then it is dropped.</summary>
+            public TimeSpan? MeshLingerUntil;
             /// <summary>The verdict has been acted on (or the mesh was dropped): the host-design transitions run as today.</summary>
             public bool MeshActed;
             public bool MeshGameConnected, MeshGameReady;
@@ -85,11 +89,17 @@ namespace OVS.Rollback.Node
             public bool MeshEngineStarted;
             public long MeshEpochMicros;
             public short MeshToldPing = -1;
+            /// <summary>The told ping last logged at Information; short.MinValue: none yet.</summary>
+            public short MeshToldPingLogged = short.MinValue;
+            /// <summary>This match's frame time in microseconds (the engine's tick interval for it).</summary>
+            public long MeshFrameMicros;
+            /// <summary>The session's EpochSteppedMicros as last logged.</summary>
+            public long MeshEpochStepped;
             public uint MeshHoldFrontier = uint.MaxValue;
             public bool MeshLeft;
             public TimeSpan MeshLeftAt;
             public TimeSpan? MeshFixedAt;
-            /// <summary>Out of the match, or held at a full stop too long: the game's datagrams are no longer delivered.</summary>
+            /// <summary>Out of the match, or held too long: the game's datagrams are no longer delivered.</summary>
             public bool MeshStopServing;
             public TimeSpan NextHoldSample, HoldSince;
             public bool InHold;
@@ -105,6 +115,9 @@ namespace OVS.Rollback.Node
 
         /// <summary>A match config fetch: the config when the server sent one this node trusts; why not, when it sent one it does not.</summary>
         private sealed record ConfigAnswer(OVSMatchConfig? Config, string? Rejected);
+
+        /// <summary>A told-ping change at least this far (ms) from the last value logged is logged at Information.</summary>
+        private const int MeshToldPingLogStepMs = 5;
 
         private readonly ILogger _log;
         private readonly ServerConfiguration _config;
@@ -410,7 +423,8 @@ namespace OVS.Rollback.Node
                             s.Mesh?.PathChanged(path.PeerIndex, MeshPathStates.Open, NowMicros());
                             // While the mesh verdict is pending, neither transition: the verdict decides (MeshAct).
                             if (MeshDeciding(s)) break;
-                            if (s.Role == Role.Forwarder && path.PeerIndex == s.HostIndex) UseTarget(s, path.Live!, relay: false);
+                            // Never after a fallback: the match is on the relay (or waits for its address) and stays there.
+                            if (s.Role == Role.Forwarder && !s.FellBack && path.PeerIndex == s.HostIndex) UseTarget(s, path.Live!, relay: false);
                             TryHostServe(s);
                         }
                     }
@@ -908,6 +922,9 @@ namespace OVS.Rollback.Node
                 var rift = ServerConfiguration.Instance.RiftCalculation;
                 // The tick interval the engine will use for this match (RollbackServer.HandleNewConnection's TickIntervalMs).
                 float tickIntervalMs = config.FrameTimeMs(1000f / ServerConfiguration.Instance.Performance.TargetFrameRate);
+                s.MeshFrameMicros = (long)Math.Round(tickIntervalMs * 1000.0);
+                // The vanish limit is in frames of the match's clock; the session counts microseconds.
+                long vanishMicros = (long)Math.Round(Math.Max(0, _settings.MeshVanishFrames) * (double)tickIntervalMs * 1000.0);
                 uint grace = ServerConfiguration.Instance.GameLogic.PredictionGraceFrames;
                 var players = config.Players.Where(p => !p.IsBot && !OVSMatchConfig.IsSpectatorEntry(p)).Select(p => p.PlayerIndex).Distinct().OrderBy(i => i).ToList();
                 var spectators = config.NodeIndexes().Where(i => !IsPlayerNode(i)).OrderBy(i => i).ToList();
@@ -915,10 +932,11 @@ namespace OVS.Rollback.Node
                 long deadlineLeft = Math.Max(0, Math.Max(5, _settings.PunchDeadlineSeconds) * 1_000_000L - (long)(now - s.Started).TotalMicroseconds);
                 var options = new MeshOptions(
                     s.MyIndex, s.HostIndex, players, spectators, config.MaxPlayers - config.NumSpectators, s.Hash, _settings.MeshCarryUnpunched,
-                    Math.Max(0, _settings.MeshNegotiationSeconds) * 1_000_000L, deadlineLeft, Math.Max(0, _settings.MeshVanishMilliseconds) * 1_000L,
+                    Math.Max(0, _settings.MeshNegotiationSeconds) * 1_000_000L, deadlineLeft, vanishMicros,
                     string.Equals(rift.PingParitySource, "Median", StringComparison.OrdinalIgnoreCase), rift.PingParityMedianWindowMs * 1_000L, rift.PingAlpha,
                     (slowest, sum, count) => PingParity.Told(slowest, sum, count, rift, tickIntervalMs),
-                    (last, missed) => InputPredictor.Predict(last, missed, grace));
+                    (last, missed) => InputPredictor.Predict(last, missed, grace),
+                    s.MeshFrameMicros);
                 s.Mesh = new MeshSession(options, NowMicros());
             }
             catch (ArgumentException e)
@@ -974,19 +992,39 @@ namespace OVS.Rollback.Node
         private void MeshTick(Session s, TimeSpan now)
         {
             var mesh = s.Mesh!;
+            if (s.MeshLingerUntil is { } lingerUntil)
+            {
+                // Fallen back on a Relay verdict: sending only, nothing of the mesh acts.
+                if (now >= lingerUntil)
+                {
+                    s.Mesh = null;
+                    s.MeshLingerUntil = null;
+                    _log.LogInformation("Match {Match}: the Relay beacon has been repeated; the mesh session ends", s.MatchId);
+                    return;
+                }
+                mesh.Tick(NowMicros());
+                FlushMesh(s, mesh);
+                return;
+            }
             if (s.Role == Role.Mesh && !s.MeshGameConnected && !s.MeshLeft && _engine.HasMatch(s.MatchId))
             {
                 // The engine made the match on the game's NewConnection: the closest thing to "connected" it exposes.
                 s.MeshGameConnected = true;
                 mesh.LocalGame(true, s.MeshGameReady, s.MeshWinningTeam);
             }
+            if (s.Role == Role.Mesh)
+            {
+                // How far the game is behind the frame clock: the coordinator moves the clock back when every live player
+                // is behind. A game no longer served is no pace to follow.
+                mesh.LocalLag(s.MeshLeft || s.MeshStopServing ? 0 : _engine.MeshLagFrames(s.MatchId));
+            }
             mesh.Tick(NowMicros());
             FlushMesh(s, mesh);
 
             if (!s.MeshActed && mesh.Mode != MeshMode.Deciding)
             {
-                MeshAct(s, mesh);
-                if (_session != s || s.Mesh is null) return;
+                MeshAct(s, mesh, now);
+                if (_session != s || s.Mesh is null || s.MeshLingerUntil is not null) return;
             }
             if (s.Role != Role.Mesh)
             {
@@ -1018,10 +1056,53 @@ namespace OVS.Rollback.Node
             {
                 s.MeshToldPing = told;
                 _engine.SetMeshToldPing(id, told);
-                _log.LogInformation("Match {Match}: every game is told a ping of {Told} ms", id, told);
+                // Under jitter the value moves by a millisecond or two many times a set: a change of 5 ms or more from the
+                // last value logged is logged at Information, the rest at Debug.
+                if (s.MeshToldPingLogged == short.MinValue || Math.Abs(told - s.MeshToldPingLogged) >= MeshToldPingLogStepMs)
+                {
+                    s.MeshToldPingLogged = told;
+                    _log.LogInformation("Match {Match}: every game is told a ping of {Told} ms", id, told);
+                }
+                else
+                {
+                    _log.LogDebug("Match {Match}: every game is told a ping of {Told} ms", id, told);
+                }
             }
+            // Freezes and fixes, logged on change only. A fix "after a freeze" is one whose freeze bit this node saw.
+            byte freeze = mesh.FreezeMask;
+            byte appeared = (byte)(freeze & ~s.MeshFreezeLast);
+            s.MeshFreezeLast = freeze;
+            s.MeshFreezeSeen |= freeze;
+            for (int slot = 0; slot < 8; slot++)
+            {
+                byte bit = (byte)(1 << slot);
+                if ((appeared & bit) != 0)
+                    _log.LogInformation("Match {Match}: player {Slot} has gone quiet; waiting for the others to agree on its last frame", id, slot);
+                if ((s.MeshFixedLogged & bit) == 0 && mesh.TryGetFixed(slot, out uint lastFrame))
+                {
+                    s.MeshFixedLogged |= bit;
+                    bool afterFreeze = (s.MeshFreezeSeen & bit) != 0;
+                    _log.LogInformation("Match {Match}: player {Slot}'s last frame is fixed at {Frame} (after {Cause})", id, slot, lastFrame,
+                        afterFreeze ? "a freeze" : "a leave, as far as this node saw");
+                }
+            }
+
+            // The hold's stretch, read once a turn: it decides giving up.
+            double heldSeconds = _engine.MeshHeldSeconds(id);
+            int heldFrames = _engine.MeshHeldFrames(id);
             if (mesh.Started)
             {
+                // A step of the epoch (the coordinator moved the frame clock back to the games), never the slew.
+                long stepped = mesh.EpochSteppedMicros;
+                if (stepped != s.MeshEpochStepped)
+                {
+                    double ms = (stepped - s.MeshEpochStepped) / 1000.0;
+                    s.MeshEpochStepped = stepped;
+                    if (coordinator)
+                        _log.LogInformation("Match {Match}: every player's game is behind the frame clock; frame 0 moves {Ms:F1} ms later for every node", id, ms);
+                    else
+                        _log.LogDebug("Match {Match}: the coordinator moved frame 0 {Ms:F1} ms later", id, ms);
+                }
                 long epoch = mesh.EpochLocalMicros;
                 if (!s.MeshEngineStarted)
                 {
@@ -1037,7 +1118,9 @@ namespace OVS.Rollback.Node
                     s.MeshEpochMicros = epoch;
                     _engine.SetMeshEpoch(id, MeshTicks.ToTicks(epoch, Stopwatch.Frequency));
                 }
-                if (now >= s.NextHoldSample)
+                // Not once the node has stopped serving its game or left the mesh: the hold is over by the node's doing
+                // (a give-up closes it in its own line), not by itself.
+                if (!s.MeshStopServing && !s.MeshLeft && now >= s.NextHoldSample)
                 {
                     // MeshLargestGap resets on each read: once a second, not every tick.
                     s.NextHoldSample = now + TimeSpan.FromSeconds(1);
@@ -1070,30 +1153,17 @@ namespace OVS.Rollback.Node
                     s.MeshStopServing = true;
                     _log.LogInformation("Match {Match}: this node is out of the match (its slot was fixed below what its game was told); no longer answering the game", id);
                 }
-                else if (_engine.MeshFullStopSeconds(id) >= Math.Max(1, _settings.MeshHoldAbandonSeconds))
+                else if (MeshHold.GiveUp(heldSeconds, heldFrames, Math.Max(1, _settings.MeshHoldAbandonSeconds), s.MeshFrameMicros))
                 {
                     s.MeshStopServing = true;
-                    _log.LogWarning("Match {Match}: no longer answering the game: it has been held at a full stop for {Seconds} s", id, _settings.MeshHoldAbandonSeconds);
-                    // Leave, so the coordinator can fix this slot.
-                    LeaveMesh(s, now, "held at a full stop too long");
-                }
-            }
-
-            // Freezes and fixes, logged on change only. A fix "after a freeze" is one whose freeze bit this node saw.
-            byte freeze = mesh.FreezeMask;
-            byte appeared = (byte)(freeze & ~s.MeshFreezeLast);
-            s.MeshFreezeLast = freeze;
-            s.MeshFreezeSeen |= freeze;
-            for (int slot = 0; slot < 8; slot++)
-            {
-                byte bit = (byte)(1 << slot);
-                if ((appeared & bit) != 0)
-                    _log.LogInformation("Match {Match}: player {Slot} has gone quiet; waiting for the others to agree on its last frame", id, slot);
-                if ((s.MeshFixedLogged & bit) == 0 && mesh.TryGetFixed(slot, out uint lastFrame))
-                {
-                    s.MeshFixedLogged |= bit;
-                    _log.LogInformation("Match {Match}: player {Slot}'s last frame is fixed at {Frame} (after {Cause})", id, slot, lastFrame,
-                        (s.MeshFreezeSeen & bit) != 0 ? "a freeze" : "a leave, as far as this node saw");
+                    // This line closes the open hold: the hold sample logs nothing more.
+                    uint largestGap = Math.Max(s.InHold ? s.HoldLargestGap : 0u, _engine.MeshLargestGap(id));
+                    s.InHold = false;
+                    _log.LogWarning("Match {Match}: no longer answering the game: it has been held for {Seconds:F1} s and advanced {Frames} frames; largest gap {Gap} frames", id, heldSeconds, heldFrames, largestGap);
+                    // The game is told the match is over, and the engine stops serving it (its cleanup follows).
+                    _engine.AbandonMesh(id);
+                    // Leave, so the coordinator (if it is still there) can fix this slot.
+                    LeaveMesh(s, now, "held too long");
                 }
             }
 
@@ -1129,7 +1199,7 @@ namespace OVS.Rollback.Node
         }
 
         /// <summary>Acts on the session's verdict, once.</summary>
-        private void MeshAct(Session s, MeshSession mesh)
+        private void MeshAct(Session s, MeshSession mesh, TimeSpan now)
         {
             s.MeshActed = true;
             _log.LogInformation("Match {Match}: mesh verdict {Mode}: {Reason}", s.MatchId, mesh.Mode, mesh.ModeReason);
@@ -1167,7 +1237,11 @@ namespace OVS.Rollback.Node
                     break;
 
                 case MeshMode.Relay:
-                    FallBack(s, mesh.ModeReason);
+                    // The coordinator's own verdict, or (any other player or a spectator) its Relay beacon, which also
+                    // reaches a node with no direct path to the coordinator through the others' forwarding. The session
+                    // stays a second for sending only, so that beacon repeats: a single copy is easily lost.
+                    FallBack(s, s.MyIndex == s.HostIndex ? mesh.ModeReason : "the coordinator's verdict was the relay",
+                        meshLingerUntil: now + TimeSpan.FromSeconds(1));
                     break;
             }
         }
@@ -1199,13 +1273,16 @@ namespace OVS.Rollback.Node
             _log.LogInformation("Match {Match}: forwarding the game to {Target}{Kind}", s.MatchId, target, relay ? " (relay)" : " (host's node)");
         }
 
-        private void FallBack(Session s, string reason)
+        private void FallBack(Session s, string reason, TimeSpan? meshLingerUntil = null)
         {
             if (s.RelayLookup is not null) return;      // already asked
+            s.FellBack = true;
             if (s.Eligible)
             {
                 // The match goes to the relay (never from a mesh-serving node): the session goes, and with it its traffic.
-                s.Mesh = null;
+                // On a Relay verdict it goes a second later (MeshTick), sending only until then.
+                if (meshLingerUntil is { } until && s.Mesh is not null) s.MeshLingerUntil = until;
+                else s.Mesh = null;
                 s.MeshActed = true;
             }
             if (s.Role == Role.Host)

@@ -73,6 +73,19 @@ internal sealed class MeshSimulation
         /// <summary>Every (slot, frame) word this node told its game: its own words and every accepted one.</summary>
         public readonly Dictionary<(int Slot, uint Frame), uint> Held = [];
         public readonly Dictionary<int, uint> LastHeld = [];
+
+        /// <summary>
+        /// The lag the node reports (its game behind the frame clock; the simulated game has no rift and keeps no lag of
+        /// its own). Following the clock, each step of the epoch since it was set takes its frames off, as a real game's
+        /// lag drops when the clock moves back to it; not following, it stays as set (a stale report).
+        /// </summary>
+        public int Lag;
+        public bool LagFollowsClock = true;
+        public long LagStepBase;
+
+        public int ReportedLag =>
+            !LagFollowsClock || Session == null ? Lag
+            : (int)Math.Max(0, Lag - (Session.EpochSteppedMicros - LagStepBase) / FrameMicros);
     }
 
     private readonly Random _rng;
@@ -133,7 +146,7 @@ internal sealed class MeshSimulation
             var options = new MeshOptions(node.Index, coordinator, Players, Spectators, teamSlots, MatchHash,
                 CarryUnpunched: true, NegotiationMicros: 1_000_000, PunchDeadlineMicros: 2_000_000, VanishMicros: 2_000_000,
                 ParityMedian: true, ParityWindowMicros: 1_000_000, PingAlpha: 0.1f,
-                ToldPing: TestToldPing, Predict: (word, since) => InputPredictor.Predict(word, since));
+                ToldPing: TestToldPing, Predict: (word, since) => InputPredictor.Predict(word, since), FrameMicros: FrameMicros);
             if (configure != null) options = configure(options);
             node.Session = new MeshSession(options, Local(node));
             node.Session.LocalGame(true, node.Ready, -1);
@@ -232,6 +245,15 @@ internal sealed class MeshSimulation
         node.Session?.LocalGame(true, ready, -1);
     }
 
+    /// <summary>Sets the lag the node reports from now on (see SimNode.Lag).</summary>
+    public void SetLag(ushort index, int frames, bool followsClock = true)
+    {
+        var node = ByIndex[index];
+        node.Lag = frames;
+        node.LagFollowsClock = followsClock;
+        node.LagStepBase = node.Session?.EpochSteppedMicros ?? 0;
+    }
+
     /// <summary>The game stalls for a while; its engine predicts its own slot meanwhile and hands that to the session.</summary>
     public void Hitch(ushort index, long micros) => ByIndex[index].HitchUntil = Now + micros;
 
@@ -281,6 +303,7 @@ internal sealed class MeshSimulation
         {
             if (node.Session == null || node.Stopped) continue;
             ProduceGame(node);
+            node.Session.LocalLag(node.ReportedLag);
             node.Session.Tick(Local(node));
             Drain(node);
         }

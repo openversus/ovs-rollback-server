@@ -34,8 +34,8 @@
     "MeshCarryUnpunched": true,
     "MeshNegotiationSeconds": 3,
     "MeshHoldFrames": 8,
-    "MeshHoldMaxRift": 20.0,
-    "MeshVanishMilliseconds": 2000,
+    "MeshHoldMaxRift": 45.0,
+    "MeshVanishFrames": 90,
     "MeshHoldAbandonSeconds": 10,
     "InputRecordDirectory": ""
   },
