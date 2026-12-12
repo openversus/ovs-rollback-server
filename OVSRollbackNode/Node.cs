@@ -116,7 +116,7 @@ namespace OVS.Rollback.Node
         /// <summary>A match config fetch: the config when the server sent one this node trusts; why not, when it sent one it does not.</summary>
         private sealed record ConfigAnswer(OVSMatchConfig? Config, string? Rejected);
 
-        /// <summary>A told-ping change at least this far (ms) from the last value logged is logged at Information.</summary>
+        /// <summary>A told-ping change at least this far (ms) from the last value logged is logged; a smaller one is not.</summary>
         private const int MeshToldPingLogStepMs = 5;
 
         private readonly ILogger _log;
@@ -1056,16 +1056,12 @@ namespace OVS.Rollback.Node
             {
                 s.MeshToldPing = told;
                 _engine.SetMeshToldPing(id, told);
-                // Under jitter the value moves by a millisecond or two many times a set: a change of 5 ms or more from the
-                // last value logged is logged at Information, the rest at Debug.
+                // Under jitter the value moves by a millisecond or two several times a second: only a change of 5 ms or
+                // more from the last value logged is logged.
                 if (s.MeshToldPingLogged == short.MinValue || Math.Abs(told - s.MeshToldPingLogged) >= MeshToldPingLogStepMs)
                 {
                     s.MeshToldPingLogged = told;
                     _log.LogInformation("Match {Match}: every game is told a ping of {Told} ms", id, told);
-                }
-                else
-                {
-                    _log.LogDebug("Match {Match}: every game is told a ping of {Told} ms", id, told);
                 }
             }
             // Freezes and fixes, logged on change only. A fix "after a freeze" is one whose freeze bit this node saw.
