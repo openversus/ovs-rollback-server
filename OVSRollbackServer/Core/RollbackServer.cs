@@ -2531,6 +2531,21 @@ namespace OVS.Rollback.Core
                         ws.Payload.NumFrames[idx] = (byte)predictedCount;
                         numPredictedOverrides += (ushort)predictedCount;
                         ServerMetrics.InputPredictions.Add(predictedCount);
+
+                        // A predicted frame is never replaced by a late real one (both use TryAdd), so a count left at
+                        // the tolerance would predict this slot up to the horizon on every tick, and a player whose
+                        // inputs trail the horizon would stay predicted for good. While the owner is still sending,
+                        // restart the count so its real frames can pass the predicted ones within the tolerance window;
+                        // a silent owner keeps the count and is predicted on every tick.
+                        long ownerLastInput;
+                        lock (peer.Lock)
+                        {
+                            ownerLastInput = peer.LastInputTimestamp;
+                        }
+                        bool ownerHeardRecently = MissTolerance.HeardRecently(
+                            Stopwatch.GetElapsedTime(ownerLastInput).TotalMilliseconds,
+                            gameConfig.MissToleranceFrames, match.TickIntervalMs);
+                        recipient.MissedInputs[(uint)idx] = MissTolerance.AfterPrediction(missedCount, ownerHeardRecently);
                     }
                 }
 
