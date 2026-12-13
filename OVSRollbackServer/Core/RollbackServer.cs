@@ -30,6 +30,10 @@ namespace OVS.Rollback.Core
         private byte MaxInputsPerFrame => (byte)Math.Min(
             (int)ServerConfiguration.Instance.GameLogic.MaxInputsPerFrame, Constants.ClientLimits.MaxFramesPerSlot);
         private int DisconnectTimeout => ServerConfiguration.Instance.GameLogic.DisconnectTimeoutSeconds;
+        /// <summary>At most this many prediction lines per player within PredictionLogWindowSeconds (PlayerInfo.PredictionLog).</summary>
+        internal const int PredictionLogLimit = 3;
+        /// <summary>The window of PredictionLogLimit; the predictions beyond the limit are reported in one line when it ends.</summary>
+        internal const int PredictionLogWindowSeconds = 10;
 
         private readonly ushort _port;
         private readonly int _maxPlayers;
@@ -2035,6 +2039,14 @@ namespace OVS.Rollback.Core
 
                 if (allDisconnected && match.Players.Count > 0)
                 {
+                    // The last ticks' predictions that were only counted: no later tick will report them.
+                    foreach (var kvp in match.Players)
+                    {
+                        var player = kvp.Value;
+                        if (!player.IsSpectator && player.PredictionLog.TryTakeAll(out int predictionEvents, out long predictionFrames))
+                            LogPredictionSummary(match, player, predictionEvents, predictionFrames);
+                    }
+
                     // Mesh mode: the coordinator posts the end of the match, not this engine; the caller learns its
                     // game is gone, and the cleanup is the same.
                     if (match.Mesh is not null)
@@ -2161,6 +2173,31 @@ namespace OVS.Rollback.Core
         // ═══════════════════════════════════════════
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        /// <summary>
+        /// One Information line for a prediction burst that stored new frames for the owner's slot, throttled per player
+        /// (PlayerInfo.PredictionLog). The caller has checked, under the owner's lock, that the owner is neither
+        /// disconnected nor known input-silent (both have their own lines); no lock is held here.
+        /// </summary>
+        private void LogPrediction(MatchState match, PlayerInfo owner, long now, uint missedCount, uint firstFrame,
+            uint newFrames, uint serverFrame, bool ownerHeardRecently)
+        {
+            if (!owner.PredictionLog.Record(now, newFrames)) return;
+            _logger.LogInformation(
+                "Match {MatchId}: no new input from player {Index} ({Name}) for {Missed} ticks; predicted {Count} frame(s) from frame {From} at server frame {ServerFrame}; {State}",
+                match.MatchId, owner.PlayerIndex, owner.PlayerName, missedCount, newFrames, firstFrame, serverFrame,
+                ownerHeardRecently
+                    ? "the player is still sending, so its inputs rejoin"
+                    : "the player has gone quiet");
+        }
+
+        /// <summary>The one line for the predictions of a player that PlayerInfo.PredictionLog did not log one by one.</summary>
+        private void LogPredictionSummary(MatchState match, PlayerInfo owner, int events, long frames)
+        {
+            _logger.LogInformation(
+                "Match {MatchId}: player {Index} ({Name}): {Events} more prediction(s) covering {Frames} frame(s) in the past {Seconds} s, not logged one by one",
+                match.MatchId, owner.PlayerIndex, owner.PlayerName, events, frames, PredictionLogWindowSeconds);
+        }
+
         private void Tick(MatchState match)
         {
             var ws = match.Workspace!;
@@ -2212,6 +2249,9 @@ namespace OVS.Rollback.Core
             bool closeLossSecond = serverFrame % Math.Max(1u, (uint)MathF.Round(1000f / match.TickIntervalMs)) == 0;
             if (closeLossSecond) match.FlushInputRecords();
 
+            // One time for the prediction log's throttle this tick (PlayerInfo.PredictionLog).
+            long predictionLogNow = Stopwatch.GetTimestamp();
+
             // ── Rift + disconnect check ──
             for (int p = 0; p < ws.PlayerCount; p++)
             {
@@ -2219,6 +2259,12 @@ namespace OVS.Rollback.Core
                 if (player.IsSpectator)
                 {
                     continue; // Spectators don't have rift or disconnect logic
+                }
+                // Before the lock (no line is logged under a lock), and before the lock block's continues, so the
+                // predictions of a player who has since disconnected are still summed up.
+                if (player.PredictionLog.TryTakeSummary(predictionLogNow, out int predictionEvents, out long predictionFrames))
+                {
+                    LogPredictionSummary(match, player, predictionEvents, predictionFrames);
                 }
                 lock (player.Lock)
                 {
@@ -2413,6 +2459,8 @@ namespace OVS.Rollback.Core
                             {
                                 ws.Payload.StartFrame[idx] = nextFrame;
                                 uint predictedCount = 0;
+                                uint newFrames = 0;
+                                uint firstNewFrame = 0;
                                 uint f = nextFrame;
                                 inputMap.TryGetValue(lastAck, out uint lastKnownInput);
 
@@ -2426,6 +2474,7 @@ namespace OVS.Rollback.Core
                                     {
                                         emitted = predicted;
                                         mesh.PredictedFrames.Add(f);   // stored: the mesh hears it after the loop
+                                        if (newFrames++ == 0) firstNewFrame = f;
                                     }
                                     else
                                     {
@@ -2439,6 +2488,25 @@ namespace OVS.Rollback.Core
                                 ws.Payload.NumFrames[idx] = (byte)predictedCount;
                                 numPredictedOverrides += (ushort)predictedCount;
                                 ServerMetrics.InputPredictions.Add(predictedCount);
+
+                                // The own slot belongs to the local game, the recipient here. HeardRecently is computed for
+                                // the log's text only; this branch's miss count is not changed by it.
+                                if (newFrames > 0 && recipient.PlayerIndex == idx)
+                                {
+                                    long ownerLastInput;
+                                    bool ownerGone;
+                                    lock (recipient.Lock)
+                                    {
+                                        ownerLastInput = recipient.LastInputTimestamp;
+                                        ownerGone = recipient.Disconnected || recipient.InputSilenceLogged;
+                                    }
+                                    bool ownerHeardRecently = MissTolerance.HeardRecently(
+                                        Stopwatch.GetElapsedTime(ownerLastInput).TotalMilliseconds,
+                                        gameConfig.MissToleranceFrames, match.TickIntervalMs);
+                                    if (!ownerGone)
+                                        LogPrediction(match, recipient, predictionLogNow, missedCount, firstNewFrame, newFrames,
+                                            serverFrame, ownerHeardRecently);
+                                }
                                 break;
                             }
                         }
@@ -2495,6 +2563,8 @@ namespace OVS.Rollback.Core
                     {
                         ws.Payload.StartFrame[idx] = nextFrame;
                         uint predictedCount = 0;
+                        uint newFrames = 0;
+                        uint firstNewFrame = 0;
                         uint f = nextFrame;
                         inputMap.TryGetValue(lastAck, out uint lastKnownInput);
 
@@ -2518,6 +2588,7 @@ namespace OVS.Rollback.Core
                             if (inputMap.TryAdd(f, predicted))
                             {
                                 emitted = predicted;
+                                if (newFrames++ == 0) firstNewFrame = f;
                             }
                             else
                             {
@@ -2538,14 +2609,21 @@ namespace OVS.Rollback.Core
                         // restart the count so its real frames can pass the predicted ones within the tolerance window;
                         // a silent owner keeps the count and is predicted on every tick.
                         long ownerLastInput;
+                        bool ownerGone;
                         lock (peer.Lock)
                         {
                             ownerLastInput = peer.LastInputTimestamp;
+                            ownerGone = peer.Disconnected || peer.InputSilenceLogged;
                         }
                         bool ownerHeardRecently = MissTolerance.HeardRecently(
                             Stopwatch.GetElapsedTime(ownerLastInput).TotalMilliseconds,
                             gameConfig.MissToleranceFrames, match.TickIntervalMs);
                         recipient.MissedInputs[(uint)idx] = MissTolerance.AfterPrediction(missedCount, ownerHeardRecently);
+
+                        // Only the pass that stored the frames reports them (the next recipient finds them in the map).
+                        if (newFrames > 0 && !ownerGone)
+                            LogPrediction(match, peer, predictionLogNow, missedCount, firstNewFrame, newFrames,
+                                serverFrame, ownerHeardRecently);
                     }
                 }
 

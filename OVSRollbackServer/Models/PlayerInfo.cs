@@ -45,6 +45,13 @@ namespace OVS.Rollback.Models
         public long LastAckTimestamp { get; set; }
         public long LastSentTimestamp { get; set; }
         public bool InputSilenceLogged { get; set; }
+        /// <summary>
+        /// Throttles the Information line logged when the engine predicts this player's inputs (RollbackServer
+        /// PredictionLogLimit lines per PredictionLogWindowSeconds, the rest summed into one line). Tick thread only.
+        /// </summary>
+        internal OVS.Rollback.Core.LogThrottle PredictionLog { get; } = new(
+            OVS.Rollback.Core.RollbackServer.PredictionLogLimit,
+            OVS.Rollback.Core.RollbackServer.PredictionLogWindowSeconds * Stopwatch.Frequency);
 
         // ── Ping smoothing ──
         public float SmoothedPing { get; set; }
