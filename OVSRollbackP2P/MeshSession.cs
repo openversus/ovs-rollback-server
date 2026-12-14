@@ -105,6 +105,8 @@ namespace OVS.Rollback.P2P
             public byte OffsetTerm;
             /// <summary>When the last datagram of any kind came from it on its direct path (long.MinValue: never).</summary>
             public long LastHeard = long.MinValue;
+            /// <summary>When a MeshInputs datagram from it was last read (long.MinValue: never): its acks arrive only in those.</summary>
+            public long LastInputs = long.MinValue;
             public bool Open => PathState == MeshPathStates.Open;
         }
 
@@ -279,7 +281,9 @@ namespace OVS.Rollback.P2P
         /// The frame this node's game must not run far past (uint.MaxValue: nothing to hold on): the lowest of the
         /// contiguous frontier of every other player slot that is not fixed, and the ack of my slot from every player
         /// peer I have an open direct path to (a carried peer's ack never reaches me) whose slot is not fixed, advanced
-        /// by the frames one trip takes (CompensatedAck). Before the start, and on a spectator's session, uint.MaxValue.
+        /// by the frames one trip takes (CompensatedAck). A direct path silent for the vanish limit (DirectPathSilent)
+        /// counts as carried: its acks have stopped, while the peer's frames go on reaching me through the others.
+        /// Before the start, and on a spectator's session, uint.MaxValue.
         /// </summary>
         public uint HoldFrontier
         {
@@ -292,10 +296,73 @@ namespace OVS.Rollback.P2P
                     if (p == _mySlot || _log.IsFixed(p)) continue;
                     hold = Math.Min(hold, _log.Frontier(p));
                     var peer = _peerByIndex[p];
-                    if (peer.Open) hold = Math.Min(hold, CompensatedAck(peer));
+                    if (peer.Open && !DirectPathSilent(peer)) hold = Math.Min(hold, CompensatedAck(peer));
                 }
                 return hold;
             }
+        }
+
+        /// <summary>
+        /// A bit per other player whose direct path is open but silent for the vanish limit (DirectPathSilent): its ack is
+        /// not waited on. 0 before the start and on a spectator's session. Read by the node to tell when a path is heard again.
+        /// </summary>
+        public byte SilentDirectPathMask
+        {
+            get
+            {
+                if (!Started || IsSpectator) return 0;
+                byte mask = 0;
+                foreach (var p in _o.Players)
+                    if (p != _mySlot && _peerByIndex[p].Open && DirectPathSilent(_peerByIndex[p])) mask |= (byte)(1 << p);
+                return mask;
+            }
+        }
+
+        /// <summary>
+        /// The bits of SilentDirectPathMask whose player this node is still in contact with by another route (a new frame of
+        /// its slot became contiguous here, or a newer status record of it arrived, since its direct path became silent and
+        /// within the vanish limit): only there is anything carried. A dead node, the peers of a node that hears nobody, and the other side of a split are
+        /// silent but not carried. Read by the node to log each change.
+        /// </summary>
+        public byte CarriedPlayerMask
+        {
+            get
+            {
+                byte silent = SilentDirectPathMask;
+                if (silent == 0) return 0;
+                byte mask = 0;
+                foreach (var p in _o.Players)
+                    if ((silent & (1 << p)) != 0 && ContactByAnotherRoute(_peerByIndex[p])) mask |= (byte)(1 << p);
+                return mask;
+            }
+        }
+
+        /// <summary>
+        /// No MeshInputs datagram (the only kind that carries acks) read from the peer for the vanish limit, at the
+        /// session's clock, counted from the latest of the last one read, when the path opened and the start (SilentSince):
+        /// no MeshInputs is sent before the start, so a path opened seconds before it is not silent on the first ticks.
+        /// Never before the start. Other datagrams on the path do not end the silence: the ack held would still be the
+        /// one from before it.
+        /// </summary>
+        private bool DirectPathSilent(Peer peer) =>
+            Started && _lastNow - SilentSince(peer) >= _o.VanishMicros;
+
+        /// <summary>Where DirectPathSilent counts a peer's silence from.</summary>
+        private long SilentSince(Peer peer) => Math.Max(_startedAt, Math.Max(peer.LastInputs, peer.OpenedAt));
+
+        /// <summary>
+        /// For a peer whose direct path is silent (DirectPathSilent): a new frame of its slot became contiguous here or a
+        /// newer status record of it arrived (by any route) since the silence reached the vanish limit, and within the
+        /// limit. Unlike InContact, the direct path's own datagrams do not count, nor does what arrived through the others
+        /// before the silence counted: a peer whose last direct inputs were lost and that then died still had frames
+        /// carried for a moment after them, and is not carried now.
+        /// </summary>
+        private bool ContactByAnotherRoute(Peer peer)
+        {
+            long last = _lastNewFrame[peer.Index];
+            if (_recordArrived.TryGetValue(peer.Index, out var arrived)) last = Math.Max(last, arrived);
+            long silentFrom = SilentSince(peer) + _o.VanishMicros;
+            return last >= silentFrom && _lastNow - last < _o.VanishMicros;
         }
 
         internal uint CompensatedAck(ushort peer) => CompensatedAck(_peerByIndex[peer]);
@@ -426,6 +493,71 @@ namespace OVS.Rollback.P2P
                 }
                 return true;
             }
+        }
+
+        // ── Read-only facts for the in-match notices (nothing here decides anything) ──
+
+        /// <summary>This node's leave was the player's own (LocalLeft with playerQuit).</summary>
+        private bool _playerQuit;
+
+        /// <summary>This node's leave was a give-up after a hold that went on too long (LocalLeft with gaveUp).</summary>
+        private bool _gaveUp;
+
+        /// <summary>My game has reported a winning team.</summary>
+        public bool LocalReportedEnd => _winningTeam >= 0;
+
+        /// <summary>Why OutOfMatch latched (the first cause); None while it has not.</summary>
+        public MeshOutCause OutOfMatchCause { get; private set; }
+
+        /// <summary>
+        /// Another player as this node holds it now: its newest record's state (game left, stepped down, the quit mark,
+        /// a reported end), its slot (fixed; frozen and not yet fixed; ever frozen here) and how long it has been out of
+        /// contact (0 before the start). Myself, a spectator or an index that is no player: default.
+        /// </summary>
+        public MeshPlayerFacts Facts(ushort player)
+        {
+            if (player == _o.MyIndex || !_players.Contains(player)) return default;
+            bool hasRecord = _table.TryGetValue(player, out var record);
+            byte state = hasRecord ? record!.State : (byte)0;
+            bool isFixed = _log.IsFixed(player);
+            return new MeshPlayerFacts(
+                HasRecord: hasRecord,
+                Fixed: isFixed,
+                Frozen: _log.IsFrozen(player) && !isFixed,
+                EverFrozen: (EverFrozenMask & (1 << player)) != 0,
+                GameLeft: (state & MeshState.GameLeft) != 0,
+                SteppedDown: (state & MeshState.SteppedDown) != 0,
+                PlayerQuit: (state & MeshState.PlayerQuit) != 0,
+                GaveUp: (state & MeshState.GaveUp) != 0,
+                ReportedEnd: hasRecord && record!.WinningTeam >= 0,
+                SilenceMicros: SilenceMicros(player, _lastNow));
+        }
+
+        /// <summary>
+        /// Another player's contiguous frontier as this node holds it now (read by the notices, which compare it with the
+        /// frontier at the start of a hold). Myself, a spectator or an index that is no player: 0.
+        /// </summary>
+        public uint FrontierOf(ushort player) =>
+            player == _o.MyIndex || !_players.Contains(player) ? 0 : _log.Frontier(player);
+
+        /// <summary>
+        /// The other players this node has lost: frozen, fixed or left without the quit mark, stepped down, or out of
+        /// contact for longer than the vanish limit less the settling time. Never a player whose record carries the
+        /// quit mark or the give-up mark. Ascending index.
+        /// </summary>
+        public IReadOnlyList<ushort> LostPlayers()
+        {
+            var lost = new List<ushort>();
+            if (IsSpectator) return lost;
+            foreach (var p in _o.Players.OrderBy(p => p))
+            {
+                if (p == _o.MyIndex) continue;
+                var f = Facts(p);
+                if (f.PlayerQuit || f.GaveUp) continue;
+                if (f.Frozen || f.Fixed || f.GameLeft || f.SteppedDown || f.SilenceMicros > _o.VanishMicros - SettleMicros)
+                    lost.Add(p);
+            }
+            return lost;
         }
 
         // ── For tests ──
@@ -577,12 +709,17 @@ namespace OVS.Rollback.P2P
         /// <summary>
         /// My game has left: my slot is pinned at its frontier (later LocalInputs are ignored), my status says GameLeft,
         /// and MeshLeave goes to every open path five times 200 ms apart. The session lives on (it still carries,
-        /// acks and forwards).
+        /// acks and forwards). <paramref name="playerQuit"/>: the player chose to leave; my record then also says
+        /// PlayerQuit (read by the other nodes' notices only, never by a decision). <paramref name="gaveUp"/>: the node
+        /// abandoned its game after a hold that went on too long; my record then also says GaveUp (the same: notices
+        /// only). The quit mark wins if both are passed. The first leave decides.
         /// </summary>
-        public void LocalLeft(long nowMicros)
+        public void LocalLeft(long nowMicros, bool playerQuit = false, bool gaveUp = false)
         {
             if (IsSpectator || _left) return;
             _left = true;
+            _playerQuit = playerQuit;
+            _gaveUp = gaveUp && !playerQuit;
             _leftFrame = _log.Frontier(_mySlot);
             _leavesSeen.Add((_o.MyIndex, _leftFrame));
             _leaveSendsLeft = LeaveSends;
@@ -591,6 +728,16 @@ namespace OVS.Rollback.P2P
             SendLeaveIfDue(nowMicros);
             // A coordinator fixes its own slot in its beacons (it holds every frame of it).
             if (IsActingCoordinator && !CalledOff) RequestLeaveFix(_mySlot, _leftFrame);
+        }
+
+        /// <summary>
+        /// My record, brought up to date, goes to every open path in this call (queued for TryDequeueOutgoing), outside
+        /// the status schedule (which is left as it is). For a leave that must be out before the node may die.
+        /// </summary>
+        public void SendStatusNow(long nowMicros)
+        {
+            UpdateMyRecord(nowMicros, fresh: Started);
+            SendToOpen(BuildStatus());
         }
 
         public void OnDatagram(ushort fromPeer, ReadOnlySpan<byte> datagram, long nowMicros)
@@ -808,22 +955,23 @@ namespace OVS.Rollback.P2P
             {
                 // A fix never moves: one named at another frame than the one I hold means I followed something the
                 // match does not have. I keep mine and am out.
-                if (_log.FixedAt(slot) != lastFrame) LeaveTheMatch();
+                if (_log.FixedAt(slot) != lastFrame) LeaveTheMatch(MeshOutCause.Other);
                 return;
             }
             // My own slot fixed while my game did not leave, at whatever frame, or below what my game has been told: frames
             // my game played (or goes on playing) are not the match's. Fixed at exactly my frontier after I left (or I am
             // the coordinator fixing myself), I stay in and feed nothing for it.
-            if (slot == _mySlot && (!_left || lastFrame < _log.Frontier(slot))) LeaveTheMatch();
+            if (slot == _mySlot && (!_left || lastFrame < _log.Frontier(slot))) LeaveTheMatch(MeshOutCause.OwnSlot);
             // Any slot fixed below a frame I already handed my engine: the same, for a node that did not count.
-            if (slot != _mySlot && _fed[slot] > lastFrame) LeaveTheMatch();
+            if (slot != _mySlot && _fed[slot] > lastFrame) LeaveTheMatch(MeshOutCause.Other);
             _log.Fix(slot, lastFrame);
         }
 
-        /// <summary>Latches OutOfMatch; my record says SteppedDown at once.</summary>
-        private void LeaveTheMatch()
+        /// <summary>Latches OutOfMatch (and the first cause, OutOfMatchCause); my record says SteppedDown at once.</summary>
+        private void LeaveTheMatch(MeshOutCause cause)
         {
             if (OutOfMatch) return;
+            OutOfMatchCause = cause;
             OutOfMatch = true;
             _recordDirty = true;
             _nextStatus = _lastNow;
@@ -833,6 +981,7 @@ namespace OVS.Rollback.P2P
         {
             if (m == null || m.MatchHash != _o.MatchHash || m.FromIndex != from.Index) return;
             if (Mode is not (MeshMode.Deciding or MeshMode.Mesh)) return;
+            from.LastInputs = nowMicros;   // the hold counts its ack only while these keep coming (DirectPathSilent)
 
             if (m.Acks.Length == _o.TeamSlots)
             {
@@ -1385,23 +1534,36 @@ namespace OVS.Rollback.P2P
         // ── Clock and start ──
 
         /// <summary>
-        /// The acting coordinator's clock minus mine: direct, else through a peer that reports its own for the term I
-        /// follow (an offset to another term's coordinator is not used).
+        /// The acting coordinator's clock minus mine: direct while the coordinator's direct path is not silent
+        /// (DirectPathSilent; always before the start); else through a peer whose own direct path is not silent and that
+        /// reports its own offset for the term I follow (an offset to another term's coordinator is not used); and only
+        /// when no peer offers one, the direct offset as it stood when the path went silent. The direct offset has no age
+        /// limit, so a node cut from the coordinator would otherwise run on with it frozen at the cut. The epoch follows
+        /// whichever is used only by Slew, so a switch between the two moves it by at most 500 us per second.
         /// </summary>
         private bool TryOffsetToCoordinator(out long offset)
         {
             offset = 0;
             ushort coordinator = ActingCoordinator;
             if (coordinator == _o.MyIndex) return true;
-            if (_clock.TryOffset(coordinator, out offset)) return true;
+            bool hasDirect = _clock.TryOffset(coordinator, out long direct);
+            bool directSilent = Started && _peerByIndex.TryGetValue(coordinator, out var toCoordinator)
+                && (!toCoordinator.Open || DirectPathSilent(toCoordinator));
+            if (hasDirect && !directSilent)
+            {
+                offset = direct;
+                return true;
+            }
             byte term = Term;
             foreach (var peer in _peers)
             {
-                if (!peer.Open || !peer.OffsetValid || peer.OffsetTerm != term || !_clock.TryOffset(peer.Index, out var toPeer)) continue;
+                if (peer.Index == coordinator || !peer.Open || DirectPathSilent(peer) || !peer.OffsetValid || peer.OffsetTerm != term
+                    || !_clock.TryOffset(peer.Index, out var toPeer)) continue;
                 offset = toPeer + peer.OffsetToCoordinator;
                 return true;
             }
-            return false;
+            offset = direct;
+            return hasDirect;
         }
 
         private void TryStart(long nowMicros)
@@ -1509,6 +1671,8 @@ namespace OVS.Rollback.P2P
             if (Mode != MeshMode.Deciding) state |= MeshState.ModeSeen;
             if (Started) state |= MeshState.Started;
             if (_left) state |= MeshState.GameLeft;
+            if (_left && _playerQuit) state |= MeshState.PlayerQuit;
+            if (_left && _gaveUp) state |= MeshState.GaveUp;
             if (SteppedDown) state |= MeshState.SteppedDown;
 
             var paths = new List<MeshPathReport>();
@@ -1625,4 +1789,15 @@ namespace OVS.Rollback.P2P
             _nextLeave = nowMicros + LeaveIntervalMicros;
         }
     }
+
+    /// <summary>Another player as a mesh session holds it now (MeshSession.Facts); read by the notices only.</summary>
+    public readonly record struct MeshPlayerFacts(bool HasRecord, bool Fixed, bool Frozen, bool EverFrozen, bool GameLeft,
+        bool SteppedDown, bool PlayerQuit, bool GaveUp, bool ReportedEnd, long SilenceMicros);
+
+    /// <summary>
+    /// Why a session is out of the match. OwnSlot: this node's slot was fixed while its game had not left, or below what
+    /// its game was told. Other: another slot fixed below a frame already handed to the engine, or a beacon naming
+    /// another frame for a fix already held.
+    /// </summary>
+    public enum MeshOutCause : byte { None = 0, OwnSlot = 1, Other = 2 }
 }

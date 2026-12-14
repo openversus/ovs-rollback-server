@@ -81,6 +81,138 @@ public class ProtocolTests
         Assert.Null(P2PProtocol.DecodeKeepAlive(bytes));
     }
 
+    // The three vectors are the contract with the mod's repository, which tests against the same bytes.
+    private static readonly byte[] NoticeVector =
+        [0x4F, 0x56, 0x53, 0x50, 0x32, 0x50, 0x01, 0x10, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x07, 0x00, 0x00, 0x00, 0x08, 0x01, 0x00, 0x41, 0x02, 0x00, 0x62, 0x63];
+    private static readonly byte[] ParentQuitVector = [0x4F, 0x56, 0x53, 0x50, 0x32, 0x50, 0x01, 0x11, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01];
+    private static readonly byte[] ParentQuitAckVector = [0x4F, 0x56, 0x53, 0x50, 0x32, 0x50, 0x01, 0x12, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01];
+    private const ulong VectorToken = 0x0102030405060708UL;
+
+    [Fact]
+    public void Notice_matches_its_vector_both_ways()
+    {
+        var m = new NoticeMessage(VectorToken, 7, 8, "A", "bc");
+        Assert.Equal(NoticeVector, P2PProtocol.Encode(m));
+        Assert.Equal(m, P2PProtocol.DecodeNotice(NoticeVector));
+        Assert.Equal(P2PMessageKind.Notice, P2PProtocol.KindOf(NoticeVector));
+        Assert.Equal(16, (int)P2PMessageKind.Notice);
+    }
+
+    [Fact]
+    public void ParentQuit_matches_its_vector_both_ways()
+    {
+        var m = new ParentQuitMessage(VectorToken);
+        Assert.Equal(ParentQuitVector, P2PProtocol.Encode(m));
+        Assert.Equal(m, P2PProtocol.DecodeParentQuit(ParentQuitVector));
+        Assert.Equal(17, (int)P2PMessageKind.ParentQuit);
+    }
+
+    [Fact]
+    public void ParentQuitAck_matches_its_vector_both_ways()
+    {
+        var m = new ParentQuitAckMessage(VectorToken);
+        Assert.Equal(ParentQuitAckVector, P2PProtocol.Encode(m));
+        Assert.Equal(m, P2PProtocol.DecodeParentQuitAck(ParentQuitAckVector));
+        Assert.Equal(18, (int)P2PMessageKind.ParentQuitAck);
+    }
+
+    [Fact]
+    public void The_new_decoders_refuse_each_others_kinds_and_the_parents()
+    {
+        Assert.Null(P2PProtocol.DecodeParentQuit(ParentQuitAckVector));
+        Assert.Null(P2PProtocol.DecodeParentQuitAck(ParentQuitVector));
+        Assert.Null(P2PProtocol.DecodeNotice(ParentQuitVector));
+        Assert.Null(P2PProtocol.DecodeParent(ParentQuitVector));
+        var parent = P2PProtocol.Encode(new ParentMessage(VectorToken));
+        Assert.Null(P2PProtocol.DecodeParentQuit(parent));
+        Assert.Null(P2PProtocol.DecodeParentQuitAck(parent));
+        Assert.Null(P2PProtocol.DecodeNotice(parent));
+    }
+
+    /// <summary>
+    /// Over-long text is cut at a character boundary: 200 two-byte characters (the cut falls between characters), one
+    /// byte then 200 two-byte characters, and 200 three-byte characters (the byte limit falls inside a character).
+    /// </summary>
+    [Theory]
+    [InlineData("", "é", 128)]
+    [InlineData("a", "é", 127)]
+    [InlineData("", "€", 126)]
+    [InlineData("", "\U0001F600", 128)]
+    [InlineData("abc", "\U0001F600", 127)]
+    public void An_over_long_title_is_cut_at_a_character_boundary(string prefix, string repeated, int expectedBytes)
+    {
+        var title = prefix + string.Concat(Enumerable.Repeat(repeated, 200));
+        var bytes = P2PProtocol.Encode(new NoticeMessage(1, 2, 8, title, "c"));
+        int titleLength = bytes[P2PProtocol.HeaderLength + 13] | bytes[P2PProtocol.HeaderLength + 14] << 8;
+        Assert.Equal(expectedBytes, titleLength);
+        var back = P2PProtocol.DecodeNotice(bytes);
+        Assert.NotNull(back);
+        Assert.DoesNotContain('�', back.Title);
+        Assert.Equal(expectedBytes, System.Text.Encoding.UTF8.GetByteCount(back.Title));
+        Assert.StartsWith(back.Title, title, StringComparison.Ordinal);
+        Assert.Equal("c", back.Caption);
+    }
+
+    [Theory]
+    [InlineData("é", 512)]
+    [InlineData("€", 510)]
+    public void An_over_long_caption_is_cut_at_a_character_boundary(string repeated, int expectedBytes)
+    {
+        var caption = string.Concat(Enumerable.Repeat(repeated, 400));
+        var back = P2PProtocol.DecodeNotice(P2PProtocol.Encode(new NoticeMessage(1, 2, 8, "t", caption)));
+        Assert.NotNull(back);
+        Assert.DoesNotContain('�', back.Caption);
+        Assert.Equal(expectedBytes, System.Text.Encoding.UTF8.GetByteCount(back.Caption));
+        Assert.StartsWith(back.Caption, caption, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Text_at_the_limits_is_not_cut()
+    {
+        var title = new string('t', 128);
+        var caption = new string('c', 512);
+        var back = P2PProtocol.DecodeNotice(P2PProtocol.Encode(new NoticeMessage(1, 2, 8, title, caption)));
+        Assert.NotNull(back);
+        Assert.Equal(title, back.Title);
+        Assert.Equal(caption, back.Caption);
+    }
+
+    [Fact]
+    public void A_malformed_notice_decodes_to_null()
+    {
+        // Truncated at every length short of the whole.
+        for (int n = 0; n < NoticeVector.Length; n++)
+            Assert.Null(P2PProtocol.DecodeNotice(NoticeVector.AsSpan(0, n)));
+        // A title length prefix one longer than the title (it swallows the caption's length), and one shorter.
+        var longer = (byte[])NoticeVector.Clone();
+        longer[21] = 0x02;
+        Assert.Null(P2PProtocol.DecodeNotice(longer));
+        var shorter = (byte[])NoticeVector.Clone();
+        shorter[24] = 0x01;
+        Assert.Null(P2PProtocol.DecodeNotice(shorter));
+        // Trailing bytes.
+        Assert.Null(P2PProtocol.DecodeNotice([.. NoticeVector, 0x00]));
+        Assert.Null(P2PProtocol.DecodeParentQuit([.. ParentQuitVector, 0x00]));
+        Assert.Null(P2PProtocol.DecodeParentQuitAck([.. ParentQuitAckVector, 0x00]));
+        Assert.Null(P2PProtocol.DecodeParentQuit(ParentQuitVector.AsSpan(0, ParentQuitVector.Length - 1)));
+        Assert.Null(P2PProtocol.DecodeParentQuitAck(ParentQuitAckVector.AsSpan(0, ParentQuitAckVector.Length - 1)));
+    }
+
+    [Fact]
+    public void A_notice_with_text_over_its_limit_or_not_UTF8_decodes_to_null()
+    {
+        // A title of 129 bytes, written by hand (the encoder would cut it).
+        var header = NoticeVector[..21];
+        byte[] overLong = [.. header, 129, 0, .. Enumerable.Repeat((byte)'t', 129), 0x02, 0x00, 0x62, 0x63];
+        Assert.Null(P2PProtocol.DecodeNotice(overLong));
+        byte[] atLimit = [.. header, 128, 0, .. Enumerable.Repeat((byte)'t', 128), 0x02, 0x00, 0x62, 0x63];
+        Assert.NotNull(P2PProtocol.DecodeNotice(atLimit));
+        // A title that is a lone continuation byte.
+        var invalid = (byte[])NoticeVector.Clone();
+        invalid[23] = 0x80;
+        Assert.Null(P2PProtocol.DecodeNotice(invalid));
+    }
+
     [Fact]
     public void Peers_rejection_and_no_relay_round_trip()
     {

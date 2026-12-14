@@ -36,13 +36,29 @@ namespace OVS.Rollback.P2P
         /// <summary>Mesh: the coordinator's decisions (mode, start, told ping, freezes, final frames), by term and generation.</summary>
         MeshBeacon = 14,
         /// <summary>Mesh: a clock exchange (request or reply) with the coordinator.</summary>
-        MeshTime = 15
+        MeshTime = 15,
+        /// <summary>
+        /// From the node to the process that started it (over loopback): a notice for the player, as finished text, to
+        /// show for a number of seconds.
+        /// </summary>
+        Notice = 16,
+        /// <summary>From the process that started the node (over loopback): "the player quit the game".</summary>
+        ParentQuit = 17,
+        /// <summary>From the node to the process that started it: "your quit is received".</summary>
+        ParentQuitAck = 18
     }
 
     /// <summary>The state bits of a <see cref="MeshNodeStatus"/>.</summary>
     public static class MeshState
     {
         public const byte GameConnected = 1, GameReady = 2, ModeSeen = 4, Started = 8, GameLeft = 16, SteppedDown = 32;
+        /// <summary>The quit mark: this node's game left because its player quit (not a lost connection).</summary>
+        public const byte PlayerQuit = 64;
+        /// <summary>
+        /// The give-up mark: this node's game was abandoned after a hold that went on too long (it gave up waiting; not a
+        /// lost connection). Never set together with <see cref="PlayerQuit"/>. With it the state byte is full.
+        /// </summary>
+        public const byte GaveUp = 128;
     }
 
     /// <summary>The mode a <see cref="MeshBeaconMessage"/> announces.</summary>
@@ -153,6 +169,19 @@ namespace OVS.Rollback.P2P
     /// </summary>
     public sealed record ParentMessage(ulong Token);
 
+    /// <summary>
+    /// A notice for the player (see <see cref="P2PMessageKind.Notice"/>). <paramref name="Id"/> counts up for the node's
+    /// lifetime, so the receiver shows an id once. The title is cut to <see cref="P2PProtocol.MaxNoticeTitleBytes"/> and
+    /// the caption to <see cref="P2PProtocol.MaxNoticeCaptionBytes"/> UTF-8 bytes, at a character boundary, when encoded.
+    /// </summary>
+    public sealed record NoticeMessage(ulong Token, uint Id, byte Seconds, string Title, string Caption);
+
+    /// <summary>The parent's word that the player quit the game (see <see cref="P2PMessageKind.ParentQuit"/>).</summary>
+    public sealed record ParentQuitMessage(ulong Token);
+
+    /// <summary>The node's answer to a <see cref="ParentQuitMessage"/>.</summary>
+    public sealed record ParentQuitAckMessage(ulong Token);
+
     public static class P2PProtocol
     {
         /// <summary>'O' 'V' 'S' 'P' '2' 'P', then the version, then the kind.</summary>
@@ -160,13 +189,15 @@ namespace OVS.Rollback.P2P
         public const byte Version = 1;
         public const int HeaderLength = 8;
         public const int MaxDatagram = 1024;
+        public const int MaxNoticeTitleBytes = 128;
+        public const int MaxNoticeCaptionBytes = 512;
         private const int MaxCandidates = 16;
         private const int MaxPeers = 16;
         private const int MaxMeshNodes = 16;
         private const int MaxMeshPaths = 16;
         private const int MaxMeshSlots = 8;
         private const byte AllMeshStateBits = MeshState.GameConnected | MeshState.GameReady | MeshState.ModeSeen | MeshState.Started | MeshState.GameLeft
-            | MeshState.SteppedDown;
+            | MeshState.SteppedDown | MeshState.PlayerQuit | MeshState.GaveUp;
         private const byte MaxMeshTerm = 7;
         private const int MaxMeshRuns = 8;
         private const int MaxMeshRunValues = 30;
@@ -264,6 +295,44 @@ namespace OVS.Rollback.P2P
             var w = new Writer(P2PMessageKind.Parent);
             w.U64(m.Token);
             return w.ToArray();
+        }
+
+        public static byte[] Encode(NoticeMessage m)
+        {
+            var w = new Writer(P2PMessageKind.Notice);
+            w.U64(m.Token);
+            w.U32(m.Id);
+            w.U8(m.Seconds);
+            w.Utf8(CutUtf8(m.Title, MaxNoticeTitleBytes));
+            w.Utf8(CutUtf8(m.Caption, MaxNoticeCaptionBytes));
+            return w.ToArray();
+        }
+
+        public static byte[] Encode(ParentQuitMessage m)
+        {
+            var w = new Writer(P2PMessageKind.ParentQuit);
+            w.U64(m.Token);
+            return w.ToArray();
+        }
+
+        public static byte[] Encode(ParentQuitAckMessage m)
+        {
+            var w = new Writer(P2PMessageKind.ParentQuitAck);
+            w.U64(m.Token);
+            return w.ToArray();
+        }
+
+        /// <summary>
+        /// The UTF-8 bytes of <paramref name="text"/>, at most <paramref name="maxBytes"/> of them, cut before the lead
+        /// byte of the first character that does not fit, so the result is always valid UTF-8.
+        /// </summary>
+        private static byte[] CutUtf8(string text, int maxBytes)
+        {
+            var bytes = Encoding.UTF8.GetBytes(text);
+            if (bytes.Length <= maxBytes) return bytes;
+            int end = maxBytes;
+            while (end > 0 && (bytes[end] & 0xC0) == 0x80) end--;
+            return bytes[..end];
         }
 
         private static void Limit(int count, int max, string what)
@@ -439,6 +508,31 @@ namespace OVS.Rollback.P2P
             return new ParentMessage(token);
         }
 
+        public static NoticeMessage? DecodeNotice(ReadOnlySpan<byte> d)
+        {
+            if (!IsP2P(d) || KindOf(d) != P2PMessageKind.Notice) return null;
+            var r = new Reader(d[HeaderLength..]);
+            if (!r.U64(out var token) || !r.U32(out var id) || !r.U8(out var seconds)
+                || !r.Utf8(MaxNoticeTitleBytes, out var title) || !r.Utf8(MaxNoticeCaptionBytes, out var caption) || !r.AtEnd) return null;
+            return new NoticeMessage(token, id, seconds, title, caption);
+        }
+
+        public static ParentQuitMessage? DecodeParentQuit(ReadOnlySpan<byte> d)
+        {
+            if (!IsP2P(d) || KindOf(d) != P2PMessageKind.ParentQuit) return null;
+            var r = new Reader(d[HeaderLength..]);
+            if (!r.U64(out var token) || !r.AtEnd) return null;
+            return new ParentQuitMessage(token);
+        }
+
+        public static ParentQuitAckMessage? DecodeParentQuitAck(ReadOnlySpan<byte> d)
+        {
+            if (!IsP2P(d) || KindOf(d) != P2PMessageKind.ParentQuitAck) return null;
+            var r = new Reader(d[HeaderLength..]);
+            if (!r.U64(out var token) || !r.AtEnd) return null;
+            return new ParentQuitAckMessage(token);
+        }
+
         public static MeshStatusMessage? DecodeMeshStatus(ReadOnlySpan<byte> d)
         {
             if (!IsP2P(d) || KindOf(d) != P2PMessageKind.MeshStatus) return null;
@@ -449,8 +543,13 @@ namespace OVS.Rollback.P2P
             {
                 if (!r.U16(out var node) || !r.U32(out var seq) || !r.U8(out var state) || !r.I8(out var team) || !r.U8(out var pathCount) || pathCount > MaxMeshPaths) return null;
                 // A record read out of step (a table of another layout) shows as a node that is neither a slot nor a
-                // spectator, an unknown state bit, or an unknown path state.
+                // spectator, an unknown state bit, a state no node sends, or an unknown path state. (Every state bit is in
+                // use since GaveUp, so the unknown-bit test refuses nothing now; it stays for a narrower layout.) A node
+                // sets the quit or give-up mark only together with GameLeft, and never both: a mark without GameLeft, or
+                // both marks, cannot be.
                 if ((node >= MaxMeshSlots && node < FirstSpectatorIndex) || (state & ~AllMeshStateBits) != 0) return null;
+                const byte Marks = MeshState.PlayerQuit | MeshState.GaveUp;
+                if ((state & Marks) == Marks || ((state & Marks) != 0 && (state & MeshState.GameLeft) == 0)) return null;
                 var paths = new List<MeshPathReport>(pathCount);
                 for (int p = 0; p < pathCount; p++)
                 {
@@ -557,6 +656,14 @@ namespace OVS.Rollback.P2P
                 _s.Write(bytes);
             }
 
+            /// <summary>Bytes already UTF-8, written as <see cref="String"/> writes a string.</summary>
+            public void Utf8(byte[] bytes)
+            {
+                if (bytes.Length > ushort.MaxValue) throw new ArgumentException("string too long");
+                U16((ushort)bytes.Length);
+                _s.Write(bytes);
+            }
+
             public void EndPoint(IPEndPoint ep)
             {
                 var ip = ep.Address.IsIPv4MappedToIPv6 ? ep.Address.MapToIPv4() : ep.Address;
@@ -600,6 +707,18 @@ namespace OVS.Rollback.P2P
                 v = "";
                 if (!U16(out var len) || !Has(len)) return false;
                 v = Encoding.UTF8.GetString(_d.Slice(_o, len));
+                _o += len;
+                return true;
+            }
+
+            /// <summary>A string as <see cref="String"/> reads it, refused when longer than <paramref name="maxBytes"/> or not valid UTF-8.</summary>
+            public bool Utf8(int maxBytes, out string v)
+            {
+                v = "";
+                if (!U16(out var len) || len > maxBytes || !Has(len)) return false;
+                var bytes = _d.Slice(_o, len);
+                if (!System.Text.Unicode.Utf8.IsValid(bytes)) return false;
+                v = Encoding.UTF8.GetString(bytes);
                 _o += len;
                 return true;
             }

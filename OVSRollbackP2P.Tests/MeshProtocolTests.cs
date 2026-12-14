@@ -443,9 +443,57 @@ public class MeshProtocolTests
         Assert.NotNull(P2PProtocol.DecodeMeshStatus(P2PProtocol.Encode(new MeshStatusMessage(Hash, 1, [Node(7, 1), Node(8888, 1)]))));
         Assert.Null(P2PProtocol.DecodeMeshStatus(P2PProtocol.Encode(new MeshStatusMessage(Hash, 1, [Node(8, 1)]))));
         Assert.NotNull(P2PProtocol.DecodeMeshStatus(P2PProtocol.Encode(new MeshStatusMessage(Hash, 1, [Node(1, 1) with { State = MeshState.SteppedDown }]))));
-        Assert.Null(P2PProtocol.DecodeMeshStatus(P2PProtocol.Encode(new MeshStatusMessage(Hash, 1, [Node(1, 1) with { State = 64 }]))));
+        // Every state bit is in use since GaveUp (128): no bit is unknown, but 255 carries both marks, which no node sends.
+        Assert.Equal(255, MeshState.GameConnected | MeshState.GameReady | MeshState.ModeSeen | MeshState.Started | MeshState.GameLeft
+            | MeshState.SteppedDown | MeshState.PlayerQuit | MeshState.GaveUp);
+        Assert.Null(P2PProtocol.DecodeMeshStatus(P2PProtocol.Encode(new MeshStatusMessage(Hash, 1,
+            [Node(1, 1) with { State = 255 }]))));
         Assert.Null(P2PProtocol.DecodeMeshStatus(P2PProtocol.Encode(new MeshStatusMessage(Hash, 1,
             [Node(1, 0) with { Paths = [new MeshPathReport(2, 0, 20)] }]))));
+    }
+
+    [Fact]
+    public void A_record_with_a_mark_without_GameLeft_or_both_marks_is_refused()
+    {
+        // A node sets the quit or the give-up mark only together with GameLeft, and never both.
+        byte Decoded(byte state) => P2PProtocol.DecodeMeshStatus(P2PProtocol.Encode(new MeshStatusMessage(Hash, 1,
+            [Node(1, 1) with { State = state }, Node(2, 1)])))?.Nodes[0].State ?? 0;
+        const byte Basic = MeshState.GameConnected | MeshState.GameReady | MeshState.ModeSeen | MeshState.Started;
+        foreach (byte refused in new[]
+                 {
+                     (byte)(Basic | MeshState.PlayerQuit),
+                     (byte)(Basic | MeshState.GaveUp),
+                     (byte)(Basic | MeshState.GameLeft | MeshState.PlayerQuit | MeshState.GaveUp),
+                 })
+            Assert.Null(P2PProtocol.DecodeMeshStatus(P2PProtocol.Encode(new MeshStatusMessage(Hash, 1, [Node(1, 1) with { State = refused }, Node(2, 1)]))));
+        foreach (byte accepted in new[]
+                 {
+                     (byte)(Basic | MeshState.GameLeft | MeshState.PlayerQuit),
+                     (byte)(Basic | MeshState.GameLeft | MeshState.GaveUp),
+                 })
+            Assert.Equal(accepted, Decoded(accepted));
+    }
+
+    [Fact]
+    public void A_status_record_carries_the_quit_mark()
+    {
+        Assert.Equal(64, MeshState.PlayerQuit);
+        var record = Node(2, 1) with { State = (byte)(MeshState.GameLeft | MeshState.PlayerQuit), LeftFrame = 4321 };
+        var back = P2PProtocol.DecodeMeshStatus(P2PProtocol.Encode(new MeshStatusMessage(Hash, 2, [record, Node(1, 0)])))!;
+        Assert.NotNull(back);
+        Assert.Equal((byte)(MeshState.GameLeft | MeshState.PlayerQuit), back.Nodes[0].State);
+        Assert.Equal(4321u, back.Nodes[0].LeftFrame);
+    }
+
+    [Fact]
+    public void A_status_record_carries_the_give_up_mark()
+    {
+        Assert.Equal(128, MeshState.GaveUp);
+        var record = Node(2, 1) with { State = (byte)(MeshState.GameLeft | MeshState.GaveUp), LeftFrame = 1234 };
+        var back = P2PProtocol.DecodeMeshStatus(P2PProtocol.Encode(new MeshStatusMessage(Hash, 2, [record, Node(1, 0)])))!;
+        Assert.NotNull(back);
+        Assert.Equal((byte)(MeshState.GameLeft | MeshState.GaveUp), back.Nodes[0].State);
+        Assert.Equal(1234u, back.Nodes[0].LeftFrame);
     }
 
     [Fact]

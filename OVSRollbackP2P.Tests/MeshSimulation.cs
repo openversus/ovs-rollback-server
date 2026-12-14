@@ -168,22 +168,28 @@ internal sealed class MeshSimulation
     /// </summary>
     public Func<ushort, ushort, byte[], byte[]?>? Tamper { get; set; }
 
-    /// <summary>The node's game leaves: it produces nothing more and its session is told (LocalLeft); the session is still stepped.</summary>
-    public void Leave(ushort index)
+    /// <summary>
+    /// The node's game leaves: it produces nothing more and its session is told (LocalLeft); the session is still stepped.
+    /// <paramref name="playerQuit"/>: the player's own quit, as the node marks it (LocalLeft with the mark, then
+    /// SendStatusNow). <paramref name="gaveUp"/>: the node's give-up after a long hold, as the node marks it (LocalLeft
+    /// with the give-up mark).
+    /// </summary>
+    public void Leave(ushort index, bool playerQuit = false, bool gaveUp = false)
     {
         var node = ByIndex[index];
         Assert.True(node.IsPlayer && node.Session != null && !node.Stopped, $"seed {Seed}: node {index} cannot leave");
         node.StopAfterFrame = node.NextFrame - 1;
-        node.Session!.LocalLeft(Local(node));
+        node.Session!.LocalLeft(Local(node), playerQuit, gaveUp);
+        if (playerQuit) node.Session.SendStatusNow(Local(node));
         node.Left = true;
         node.LeftFrame = node.Session.Log.Frontier(index);
         Drain(node);
     }
 
     /// <summary>A leave, then the session stops being stepped one second later (the node exits).</summary>
-    public void Exit(ushort index)
+    public void Exit(ushort index, bool playerQuit = false, bool gaveUp = false)
     {
-        Leave(index);
+        Leave(index, playerQuit, gaveUp);
         ByIndex[index].StopAt = Now + 1_000_000;
     }
 

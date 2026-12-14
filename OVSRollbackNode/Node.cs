@@ -69,7 +69,11 @@ namespace OVS.Rollback.Node
             public TimeSpan LastGame = now;
             public bool PeersComplete;
             public bool GameDisconnecting;
-            public bool HeardFromTarget;        // forwarder: a game datagram has come back from its target
+            /// <summary>When the game last sent play traffic (an Input or a MatchResult), in NowMicros; -1 before any. Not LastGame: acks and quality data move that in every state.</summary>
+            public long GameLastPlayMicros = -1;
+            /// <summary>The game sent a Disconnecting with a reason other than 0 in this session (its own session failed).</summary>
+            public bool GameFailedDisconnecting;
+            public bool HeardFromTarget;       // forwarder: a game datagram has come back from its target
             public bool NotifyFallback;         // was the host and fell back: tell the peers on open paths
             public TimeSpan NoticesUntil, NextNotice;
 
@@ -118,6 +122,26 @@ namespace OVS.Rollback.Node
             public uint HoldLargestGap;
             /// <summary>Freeze bits as last polled, and the slots whose fix has been logged.</summary>
             public byte MeshFreezeLast, MeshFixedLogged;
+            /// <summary>Carried player bits as last polled, and those whose "carried" line was logged (a fixed player's is not).</summary>
+            public byte MeshCarriedLast, MeshCarriedLogged;
+
+            // ── In-match notices (MeshNoticeRules) ──
+            /// <summary>
+            /// The other players decided for this match: a Left or LostConnection notice was sent about them, or they gave
+            /// up waiting (MeshNoticeRules.IsGiveUpLeave: no notice, ever). Nothing more about them this match.
+            /// </summary>
+            public readonly HashSet<ushort> NoticeAnnounced = [];
+            /// <summary>When each other player was first seen out of the match (fixed, left or stepped down), in NowMicros.</summary>
+            public readonly Dictionary<ushort, long> NoticeOutSince = [];
+            /// <summary>This player's own end has been explained (once per match).</summary>
+            public bool NoticeOwnEndExplained;
+            /// <summary>This player was told its own game froze (notice 10, MeshNoticeRules.IsOwnFreeze; once per match).</summary>
+            public bool NoticeOwnFreezeTold;
+            /// <summary>The engine's hold is on (MeshHeldSeconds above 0), this hold was announced, and the slots fixed when it began.</summary>
+            public bool NoticeHoldOn, NoticeHoldAnnounced;
+            public byte NoticeHoldFixedAtStart;
+            /// <summary>Each other mesh player's frontier here when this hold began (MeshSession.FrontierOf); empty while no hold is on.</summary>
+            public readonly Dictionary<ushort, uint> NoticeHoldFrontierAtStart = [];
         }
 
         /// <summary>An engine event of a mesh match, queued from the engine's threads and handled on the node's loop thread.</summary>
@@ -147,6 +171,10 @@ namespace OVS.Rollback.Node
         /// <summary>The watchdog token the parent's keepalives must carry; null when there is no watchdog.</summary>
         private readonly ulong? _parentToken;
         private TimeSpan _lastParent;
+        /// <summary>Where the parent's last valid keepalive came from: the in-match notices go there. Null before one.</summary>
+        private IPEndPoint? _parentEndPoint;
+        /// <summary>The last notice id sent (counting up from 1 for the node's lifetime).</summary>
+        private uint _noticeId;
         /// <summary>Set when the node decides to stop (the parent is gone); the loop ends and RunAsync returns.</summary>
         private string? _stopReason;
         /// <summary>The engine raises its mesh events on its receive and tick threads; MeshSession is single-threaded.</summary>
@@ -354,11 +382,38 @@ namespace OVS.Rollback.Node
             if (s is null) return;
             s.LastGame = now;
             s.GameEndPoint = from;
-            if (type == ClientMessageType.Disconnecting && !s.GameDisconnecting)
+            // Only Input and MatchResult count as play: a failed game keeps sending acks and quality data.
+            if (type is ClientMessageType.Input or ClientMessageType.MatchResult)
+                s.GameLastPlayMicros = NowMicros();
+            if (type == ClientMessageType.Disconnecting)
             {
-                s.GameDisconnecting = true;
-                _log.LogInformation("Match {Match}: the game is leaving", s.MatchId);
-                if (s.Role == Role.Mesh) LeaveMesh(s, now, "the game sent Disconnecting");
+                // The reason byte after the header (1 type + 4 sequence, MessageSerializer.HeaderSize; ReadDisconnecting reads
+                // it unchecked, so it is read here with a length check). Null when missing: then neither a quit nor a failure.
+                byte? reason = decompressed.Length > 5 ? decompressed[5] : null;
+                bool failedBefore = s.GameFailedDisconnecting;
+                if (reason is { } r && r != 0)
+                    s.GameFailedDisconnecting = true;
+                if (!s.GameDisconnecting)
+                {
+                    s.GameDisconnecting = true;
+                    _log.LogInformation("Match {Match}: the game is leaving (reason {Reason})", s.MatchId, reason?.ToString() ?? "unreadable");
+                    if (s.Role == Role.Mesh)
+                    {
+                        bool served = !s.MeshStopServing, kicked = s.MeshKick == true;
+                        // The game's own session failed: told to this player once, before the leave, as its own end.
+                        if (reason is { } failure && s.Mesh is { } failedMesh && IsPlayerNode(s.MyIndex) && !s.MeshLeft && !s.NoticeOwnEndExplained
+                            && MeshNoticeRules.IsOwnFailure(served, kicked, failedMesh.LocalReportedEnd, failure))
+                        {
+                            s.NoticeOwnEndExplained = true;
+                            SendNotice(s, MatchNotices.Dropped());
+                        }
+                        // The player's own quit: reason 0 from a game still served, not kicked, no end reported, no failure
+                        // before, and play traffic within MeshNoticeRules.QuitLiveMicros.
+                        LeaveMesh(s, now, "the game sent Disconnecting",
+                            playerQuit: reason is { } quitReason && s.Mesh is { } leaving
+                                && MeshNoticeRules.IsPlayerQuit(served, kicked, leaving.LocalReportedEnd, quitReason, failedBefore, MicrosSinceLastPlay(s)));
+                    }
+                }
             }
 
             switch (s.Role)
@@ -488,6 +543,26 @@ namespace OVS.Rollback.Node
                     if (_parentToken is { } expected && IPAddress.IsLoopback(from.Address) && P2PProtocol.DecodeParent(data) is { } parent && parent.Token == expected)
                     {
                         _lastParent = now;
+                        // Where the notices go: the mod reads its keepalive socket.
+                        _parentEndPoint = new IPEndPoint(from.Address, from.Port);
+                    }
+                    break;
+
+                case P2PMessageKind.ParentQuit:
+                    // The mod: the player is closing the game. Accepted exactly as Parent is; anything else is noise.
+                    if (_parentToken is { } quitToken && IPAddress.IsLoopback(from.Address) && P2PProtocol.DecodeParentQuit(data) is { } quit && quit.Token == quitToken)
+                    {
+                        if (s is not null && s.Role == Role.Mesh && s.Mesh is { } quitMesh && !s.MeshLeft
+                            && MeshNoticeRules.IsPlayerQuit(gameStillServed: !s.MeshStopServing, kicked: s.MeshKick == true, quitMesh.LocalReportedEnd,
+                                reason: 0, failedBefore: s.GameFailedDisconnecting, MicrosSinceLastPlay(s)))
+                        {
+                            LeaveMesh(s, now, "the player is closing the game", playerQuit: true);
+                            // The marked record and the leave out before the answer: on Windows the node dies with the game.
+                            quitMesh.SendStatusNow(NowMicros());
+                            FlushMesh(s, quitMesh);
+                        }
+                        var ack = P2PProtocol.Encode(new ParentQuitAckMessage(quitToken));
+                        Send(ack, ack.Length, from);
                     }
                     break;
             }
@@ -760,6 +835,9 @@ namespace OVS.Rollback.Node
         }
 
         private static bool IsPlayerNode(ushort index) => index < P2PProtocol.FirstSpectatorIndex;
+
+        /// <summary>Microseconds since the game's last Input or MatchResult; -1 when it never sent one (never a quit).</summary>
+        private static long MicrosSinceLastPlay(Session s) => s.GameLastPlayMicros < 0 ? -1 : NowMicros() - s.GameLastPlayMicros;
 
         /// <summary>
         /// The host serves once every player's path is open; a spectator's path neither delays it nor sends the match to
@@ -1104,10 +1182,51 @@ namespace OVS.Rollback.Node
                         MeshNodeRules.FixCause((mesh.EverFrozenMask & bit) != 0));
                 }
             }
+            // A direct path silent for the vanish limit: the hold no longer waits on that player's ack. Logged on change
+            // only; "heard again" only for a path still open (one dropped by PeerPath logs its own line).
+            // "Carried" only where something is: the direct path is silent and the player is still reached through the
+            // others. "Heard again" only when the direct path itself is heard again; a carried player lost altogether is
+            // not heard again, and its "carried" line stands until it is.
+            byte carried = mesh.CarriedPlayerMask;
+            byte silentPaths = mesh.SilentDirectPathMask;
+            byte carriedChanged = (byte)(carried ^ s.MeshCarriedLast);
+            s.MeshCarriedLast = carried;
+            for (int slot = 0; slot < 8; slot++)
+            {
+                byte bit = (byte)(1 << slot);
+                if ((carriedChanged & bit) != 0 && (carried & bit) != 0 && (s.MeshCarriedLogged & bit) == 0)
+                {
+                    if (mesh.TryGetFixed(slot, out _)) continue;
+                    s.MeshCarriedLogged |= bit;
+                    _log.LogInformation("Match {Match}: the direct path to player {Slot} is silent; it is carried through the others", id, slot);
+                }
+                else if ((s.MeshCarriedLogged & bit) != 0 && (silentPaths & bit) == 0)
+                {
+                    s.MeshCarriedLogged &= (byte)~bit;
+                    if (s.Peers.TryGetValue((ushort)slot, out var path) && path.State == PeerPathState.Open)
+                        _log.LogInformation("Match {Match}: the direct path to player {Slot} is heard again", id, slot);
+                }
+            }
 
             // The hold's stretch, read once a turn: it decides giving up.
             double heldSeconds = _engine.MeshHeldSeconds(id);
             int heldFrames = _engine.MeshHeldFrames(id);
+            // The hold as the notices see it: one unbroken stretch from the first turn it is on until MeshHeldSeconds is 0
+            // again; the slots fixed when it began, so a fix since is seen, and each other player's frontier, so a player
+            // whose frames have stopped since is seen.
+            if (heldSeconds <= 0)
+            {
+                s.NoticeHoldOn = false;
+                s.NoticeHoldAnnounced = false;
+                s.NoticeHoldFrontierAtStart.Clear();
+            }
+            else if (!s.NoticeHoldOn)
+            {
+                s.NoticeHoldOn = true;
+                s.NoticeHoldFixedAtStart = s.MeshFixedLogged;
+                s.NoticeHoldFrontierAtStart.Clear();
+                foreach (ushort p in OtherMeshPlayers(s)) s.NoticeHoldFrontierAtStart[p] = mesh.FrontierOf(p);
+            }
             if (mesh.Started)
             {
                 // A step of the epoch (the coordinator moved the frame clock back to the games), never the slew.
@@ -1187,6 +1306,19 @@ namespace OVS.Rollback.Node
                 if (s.MeshKick == false)
                     _log.LogInformation("Match {Match}: the match ended for every player; the game is left to finish", id);
             }
+            // Why the game is about to be kicked, told to the player once, before the first Kick below (cut off first, then
+            // its own slot, another cause, a call-off). Not after the player's own leave or a give-up already explained.
+            if (s.MeshKick == true && IsPlayerNode(s.MyIndex) && !s.MeshLeft && !s.MeshStopServing && !s.NoticeOwnEndExplained
+                && ((mesh.OutOfMatch && !s.MeshOutOfMatchActed) || (mesh.CutOff && !s.MeshCutOffActed) || (mesh.CalledOff && !s.MeshCalledOffActed)))
+            {
+                var kind = MeshNoticeRules.ForOwnEnd(kick: true, mesh.CutOff, mesh.OutOfMatchCause, mesh.CalledOff, gaveUp: false,
+                    stalledPlayers: 0, s.NoticeOwnEndExplained);
+                if (OwnEndNotice(s, mesh, kind, []) is { } notice)
+                {
+                    s.NoticeOwnEndExplained = true;
+                    SendNotice(s, notice);
+                }
+            }
             if (mesh.OutOfMatch && !s.MeshOutOfMatchActed)
             {
                 s.MeshOutOfMatchActed = true;
@@ -1230,12 +1362,27 @@ namespace OVS.Rollback.Node
                     uint largestGap = Math.Max(s.InHold ? s.HoldLargestGap : 0u, _engine.MeshLargestGap(id));
                     s.InHold = false;
                     _log.LogWarning("Match {Match}: no longer answering the game: it has been held for {Seconds:F1} s and advanced {Frames} frames; largest gap {Gap} frames", id, heldSeconds, heldFrames, largestGap);
+                    // Why, told to the player before the game is told the match is over: the players stalled now (frames
+                    // stopped since the hold began, still in contact), read before the game is abandoned.
+                    if (IsPlayerNode(s.MyIndex) && !s.MeshLeft)
+                    {
+                        var stalled = StalledPlayers(s, mesh);
+                        var kind = MeshNoticeRules.ForOwnEnd(kick: false, cutOff: false, MeshOutCause.None, calledOff: false, gaveUp: true, stalled.Count, s.NoticeOwnEndExplained);
+                        if (OwnEndNotice(s, mesh, kind, stalled) is { } notice)
+                        {
+                            s.NoticeOwnEndExplained = true;
+                            SendNotice(s, notice);
+                        }
+                    }
                     // The game is told the match is over, and the engine stops serving it (its cleanup follows).
                     _engine.AbandonMesh(id);
                     // Leave, so the coordinator (if it is still there) can fix this slot.
-                    LeaveMesh(s, now, "held too long");
+                    LeaveMesh(s, now, "held too long", gaveUp: true);
                 }
             }
+
+            // The notices about other players and about a hold (each decided by MeshNoticeRules), after this turn's kicks.
+            MeshNotices(s, mesh, heldSeconds);
 
             // A session whose game has left lives on to carry and forward, until every player is fixed or the match is
             // called off (and the beacon that says so has had two seconds of repeats), or the game timeout after the leave.
@@ -1321,14 +1468,131 @@ namespace OVS.Rollback.Node
             }
         }
 
-        /// <summary>The local game has left the match (Disconnecting, gone from the engine, timed out, or the node is stopping): once.</summary>
-        private void LeaveMesh(Session s, TimeSpan now, string why)
+        /// <summary>
+        /// The local game has left the match (Disconnecting, gone from the engine, timed out, or the node is stopping): once.
+        /// <paramref name="playerQuit"/>: the player chose to leave (Disconnecting or the mod's ParentQuit, MeshNoticeRules.IsPlayerQuit);
+        /// the leave then carries the quit mark, read only by the other nodes' notices. <paramref name="gaveUp"/>: the node
+        /// abandoned its game after a hold that went on too long; the leave then carries the give-up mark (the same).
+        /// </summary>
+        private void LeaveMesh(Session s, TimeSpan now, string why, bool playerQuit = false, bool gaveUp = false)
         {
             if (s.MeshLeft || s.Mesh is null) return;
             s.MeshLeft = true;
             s.MeshLeftAt = now;
-            s.Mesh.LocalLeft(NowMicros());
-            _log.LogInformation("Match {Match}: the game leaves the mesh ({Why}); the session stays to carry and forward", s.MatchId, why);
+            s.Mesh.LocalLeft(NowMicros(), playerQuit, gaveUp);
+            if (playerQuit)
+                _log.LogInformation("Match {Match}: the game leaves the mesh ({Why}); the player's own quit; the session stays to carry and forward", s.MatchId, why);
+            else
+                _log.LogInformation("Match {Match}: the game leaves the mesh ({Why}); the session stays to carry and forward", s.MatchId, why);
+        }
+
+        // ── In-match notices (MeshNoticeRules decides, MatchNotices words them) ──
+
+        /// <summary>
+        /// One notice for this node's player: always an Information line (the bench reads it); then, with a parent token
+        /// and a keepalive heard, the Notice datagram to the endpoint that keepalive came from.
+        /// </summary>
+        private void SendNotice(Session s, MatchNotice n)
+        {
+            _log.LogInformation("Match {Match}: notice {Number} for the player: {Title} | {Caption}", s.MatchId, (byte)n.Kind, n.Title, n.Caption);
+            if (_parentToken is { } token && _parentEndPoint is { } to)
+            {
+                var data = P2PProtocol.Encode(new NoticeMessage(token, ++_noticeId, MatchNotices.Seconds, n.Title, n.Caption));
+                Send(data, data.Length, to);
+            }
+        }
+
+        /// <summary>The other players of the match by the config (spectator entries left out), never this node's own.</summary>
+        private static IEnumerable<ushort> OtherPlayers(Session s) =>
+            s.Config?.Players.Where(e => !OVSMatchConfig.IsSpectatorEntry(e) && e.PlayerIndex != s.MyIndex).Select(e => e.PlayerIndex).Distinct()
+            ?? Enumerable.Empty<ushort>();
+
+        /// <summary>
+        /// The other players of the mesh session, by the same rule as its options (CreateMeshSession: no bot, no
+        /// spectator), so every index here is one the session knows. Ascending.
+        /// </summary>
+        private static IEnumerable<ushort> OtherMeshPlayers(Session s) =>
+            s.Config?.Players.Where(e => !e.IsBot && !OVSMatchConfig.IsSpectatorEntry(e) && e.PlayerIndex != s.MyIndex)
+                .Select(e => e.PlayerIndex).Distinct().OrderBy(i => i)
+            ?? Enumerable.Empty<ushort>();
+
+        /// <summary>
+        /// The players the hold is stalled on now (MeshNoticeRules.IsStalled against the frontiers kept when this hold
+        /// began), ascending. A player with no frontier kept (no hold on) is never stalled.
+        /// </summary>
+        private static IReadOnlyList<ushort> StalledPlayers(Session s, MeshSession mesh) =>
+            OtherMeshPlayers(s)
+                .Where(p => s.NoticeHoldFrontierAtStart.TryGetValue(p, out uint atStart)
+                    && MeshNoticeRules.IsStalled(mesh.Facts(p), atStart, mesh.FrontierOf(p)))
+                .ToList();
+
+        /// <summary>The names a notice may carry (MeshNoticeRules.NamesOf over the config's non-spectator entries).</summary>
+        private static IReadOnlyList<string?> NoticeNames(Session s, IEnumerable<ushort> players) =>
+            MeshNoticeRules.NamesOf(players, s.MyIndex,
+                p => s.Config?.Players.FirstOrDefault(e => e.PlayerIndex == p && !OVSMatchConfig.IsSpectatorEntry(e))?.PlayerName);
+
+        /// <summary>The notice for this player's own abnormal end (MeshNoticeRules.ForOwnEnd's kind), its names filled.</summary>
+        private static MatchNotice? OwnEndNotice(Session s, MeshSession mesh, MatchNoticeKind? kind, IReadOnlyList<ushort> stalled) => kind switch
+        {
+            MatchNoticeKind.YourConnection => MatchNotices.YourConnection(),
+            MatchNoticeKind.Dropped => MatchNotices.Dropped(),
+            // The players this node has lost, never one whose game reported the end of the match.
+            MatchNoticeKind.CalledOff => MatchNotices.CalledOff(NoticeNames(s, mesh.LostPlayers().Where(p => !mesh.Facts(p).ReportedEnd))),
+            MatchNoticeKind.Abandoned => MatchNotices.Abandoned(NoticeNames(s, stalled)),
+            _ => null,
+        };
+
+        /// <summary>
+        /// The notices about other players and about a hold, once a turn (after the kicks and the give-up, so a game gone
+        /// this turn hears nothing more): one per other player per match, one per hold.
+        /// </summary>
+        private void MeshNotices(Session s, MeshSession mesh, double heldSeconds)
+        {
+            if (!IsPlayerNode(s.MyIndex)) return;
+            bool localGone = s.MeshLeft || s.MeshStopServing || s.MeshKick == true;
+            long nowMicros = NowMicros();
+            bool anyFrozen = false, sawGiveUpLeaver = false;
+            foreach (ushort p in OtherPlayers(s))
+            {
+                var facts = mesh.Facts(p);
+                anyFrozen |= facts.Frozen;
+                bool outOfMatch = facts.Fixed || facts.GameLeft || facts.SteppedDown;
+                // Read before the announced skip: a give-up leaver decided on an earlier turn still counts for notice 10.
+                sawGiveUpLeaver |= outOfMatch && MeshNoticeRules.IsGiveUpLeave(facts);
+                if (s.NoticeAnnounced.Contains(p) || !outOfMatch) continue;
+                if (!s.NoticeOutSince.TryGetValue(p, out long since)) s.NoticeOutSince[p] = since = nowMicros;
+                var kind = MeshNoticeRules.ForOtherPlayer(facts, mesh.LocalReportedEnd, localGone, nowMicros - since);
+                if (kind is null)
+                {
+                    // A player who gave up waiting is nobody's lost connection: decided now, without a notice.
+                    if (MeshNoticeRules.IsGiveUpLeave(facts)) s.NoticeAnnounced.Add(p);
+                    continue;
+                }
+                s.NoticeAnnounced.Add(p);
+                string? name = NoticeNames(s, [p]) is { Count: > 0 } named ? named[0] : null;
+                SendNotice(s, kind == MatchNoticeKind.Left ? MatchNotices.Left(name) : MatchNotices.LostConnection(name));
+            }
+
+            // Another player gave up waiting while this node's own game has sent nothing for the hold's 2 s: the others
+            // waited on this game. Told once per match, never once this game is gone or reported an end.
+            if (MeshNoticeRules.IsOwnFreeze(sawGiveUpLeaver, MicrosSinceLastPlay(s), localGone, mesh.LocalReportedEnd, s.NoticeOwnFreezeTold))
+            {
+                s.NoticeOwnFreezeTold = true;
+                // Notice 10 explains how this player's match ended: a later cut-off, call-off or give-up here says nothing more.
+                s.NoticeOwnEndExplained = true;
+                SendNotice(s, MatchNotices.GameFroze());
+            }
+
+            // A hold that keeps going; never once this game reported the end of the match (it lingers, and a hold then is
+            // the others leaving, not a problem).
+            if (!mesh.Started || s.NoticeHoldAnnounced || heldSeconds < MeshNoticeRules.HoldSeconds
+                || mesh.LocalReportedEnd || mesh.EveryPlayerReportedTheEnd) return;
+            var stalled = StalledPlayers(s, mesh);
+            var hold = MeshNoticeRules.ForHold(heldSeconds, anyFrozen, (s.MeshFixedLogged & ~s.NoticeHoldFixedAtStart) != 0,
+                gameStillServed: !s.MeshStopServing && !s.MeshLeft, stalled.Count, s.NoticeHoldAnnounced);
+            if (hold is null) return;
+            s.NoticeHoldAnnounced = true;
+            SendNotice(s, MatchNotices.Waiting(NoticeNames(s, stalled)));
         }
 
         /// <summary>The node is stopping: a mesh player whose game is still in the match leaves first. True when there is a leave to send.</summary>
