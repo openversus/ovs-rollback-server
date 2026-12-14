@@ -25,28 +25,30 @@ namespace OVS.Rollback.P2P
         /// the way it would by itself (its configured relay, or the server's), so no peer can be sent anywhere by it.
         /// </summary>
         Fallback = 7,
-        /// <summary>Mesh: a node's table of what it knows of every node of the match (its own record included).</summary>
-        MeshStatus = 8,
-        /// <summary>Mesh: the coordinator's decisions (mode, start, told ping, freezes, final frames), by generation.</summary>
-        MeshBeacon = 9,
+        // 8, 9 and 11 are retired: node 2026.12.13.04 sent its status, beacon and time in the older layouts under them.
+        // They are neither sent nor accepted, so that node and this one do not see each other as mesh speakers.
         /// <summary>Mesh: a node's acks of every slot and runs of inputs it holds.</summary>
         MeshInputs = 10,
-        /// <summary>Mesh: a clock exchange (request or reply) with the coordinator.</summary>
-        MeshTime = 11,
         /// <summary>Mesh: "my game has left, its last frame was this one".</summary>
-        MeshLeave = 12
+        MeshLeave = 12,
+        /// <summary>Mesh: a node's table of what it knows of every node of the match (its own record included).</summary>
+        MeshStatus = 13,
+        /// <summary>Mesh: the coordinator's decisions (mode, start, told ping, freezes, final frames), by term and generation.</summary>
+        MeshBeacon = 14,
+        /// <summary>Mesh: a clock exchange (request or reply) with the coordinator.</summary>
+        MeshTime = 15
     }
 
     /// <summary>The state bits of a <see cref="MeshNodeStatus"/>.</summary>
     public static class MeshState
     {
-        public const byte GameConnected = 1, GameReady = 2, ModeSeen = 4, Started = 8, GameLeft = 16;
+        public const byte GameConnected = 1, GameReady = 2, ModeSeen = 4, Started = 8, GameLeft = 16, SteppedDown = 32;
     }
 
     /// <summary>The mode a <see cref="MeshBeaconMessage"/> announces.</summary>
     public static class MeshModes
     {
-        public const byte Deciding = 0, Mesh = 1, Host = 2, Relay = 3;
+        public const byte Deciding = 0, Mesh = 1, Host = 2, Relay = 3, CalledOff = 4;
     }
 
     /// <summary>The state of one path in a <see cref="MeshPathReport"/>.</summary>
@@ -62,10 +64,12 @@ namespace OVS.Rollback.P2P
     /// What is known of one node: its record's sequence (higher wins), its <see cref="MeshState"/> bits, the winning
     /// team its game reported (-1 until it does), its paths, its frozen report: a bit per slot it holds frozen (not
     /// yet fixed) and, for each bit set, lowest slot first, the frontier it froze that slot at; and how many frames its
-    /// game is behind the mesh frame clock (0 when level or ahead, before the start, and on a spectator).
+    /// game is behind the mesh frame clock (0 when level or ahead, before the start, and on a spectator); the frame its
+    /// game left at (0 while it has not); and the term and generation of the beacon it holds (0 and 0 before any).
     /// </summary>
     public sealed record MeshNodeStatus(ushort Node, uint Seq, byte State, sbyte WinningTeam, IReadOnlyList<MeshPathReport> Paths,
-        byte FrozenMask, IReadOnlyList<uint> FrozenFrontiers, ushort LagFrames = 0)
+        byte FrozenMask, IReadOnlyList<uint> FrozenFrontiers, ushort LagFrames = 0,
+        uint LeftFrame = 0, byte BeaconTerm = 0, uint BeaconGeneration = 0)
     {
         /// <summary>A record with no slot frozen.</summary>
         public MeshNodeStatus(ushort node, uint seq, byte state, sbyte winningTeam, IReadOnlyList<MeshPathReport> paths)
@@ -88,9 +92,12 @@ namespace OVS.Rollback.P2P
     /// <summary>The last frame of a slot whose game has left.</summary>
     public sealed record MeshFinal(byte Slot, uint LastFrame);
 
-    /// <summary>The coordinator's decisions. <paramref name="EpochMicros"/> is in the coordinator's clock.</summary>
+    /// <summary>
+    /// The coordinator's decisions. <paramref name="Coordinator"/> is the speaker's index, <paramref name="Term"/> the
+    /// term it coordinates in (0 to 7). <paramref name="EpochMicros"/> is in the coordinator's clock.
+    /// </summary>
     public sealed record MeshBeaconMessage(ulong MatchHash, ushort Coordinator, uint Generation, byte Mode, bool Started,
-        long EpochMicros, ushort ToldPing, byte FreezeMask, IReadOnlyList<MeshFinal> Final)
+        long EpochMicros, ushort ToldPing, byte FreezeMask, IReadOnlyList<MeshFinal> Final, byte Term = 0)
     {
         public const ushort NoPing = 0xFFFF;
     }
@@ -101,8 +108,12 @@ namespace OVS.Rollback.P2P
     /// <summary>A node's acks (per slot; 0 = nothing held) and the runs of inputs it sends.</summary>
     public sealed record MeshInputsMessage(ulong MatchHash, ushort FromIndex, uint[] Acks, byte FrozenMask, IReadOnlyList<MeshRun> Runs);
 
-    /// <summary>A clock exchange; times are microseconds of the sender's monotonic clock.</summary>
-    public sealed record MeshTimeMessage(ulong MatchHash, ushort FromIndex, bool Reply, long T1, long T2, long T3, bool OffsetValid, long OffsetToCoordinator);
+    /// <summary>
+    /// A clock exchange; times are microseconds of the sender's monotonic clock. <paramref name="Term"/> is the term of the
+    /// coordinator <paramref name="OffsetToCoordinator"/> refers to (0 to 7).
+    /// </summary>
+    public sealed record MeshTimeMessage(ulong MatchHash, ushort FromIndex, bool Reply, long T1, long T2, long T3, bool OffsetValid, long OffsetToCoordinator,
+        byte Term = 0);
 
     public sealed record MeshLeaveMessage(ulong MatchHash, ushort FromIndex, uint LastFrame);
 
@@ -154,7 +165,9 @@ namespace OVS.Rollback.P2P
         private const int MaxMeshNodes = 16;
         private const int MaxMeshPaths = 16;
         private const int MaxMeshSlots = 8;
-        private const byte AllMeshStateBits = MeshState.GameConnected | MeshState.GameReady | MeshState.ModeSeen | MeshState.Started | MeshState.GameLeft;
+        private const byte AllMeshStateBits = MeshState.GameConnected | MeshState.GameReady | MeshState.ModeSeen | MeshState.Started | MeshState.GameLeft
+            | MeshState.SteppedDown;
+        private const byte MaxMeshTerm = 7;
         private const int MaxMeshRuns = 8;
         private const int MaxMeshRunValues = 30;
         private const int MaxMeshFinals = 8;
@@ -285,6 +298,9 @@ namespace OVS.Rollback.P2P
                 w.U8(n.FrozenMask);
                 foreach (var f in n.FrozenFrontiers) w.U32(f);
                 w.U16(n.LagFrames);
+                w.U32(n.LeftFrame);
+                w.U8(n.BeaconTerm);
+                w.U32(n.BeaconGeneration);
             }
             return w.ToArray();
         }
@@ -301,6 +317,7 @@ namespace OVS.Rollback.P2P
             w.I64(m.EpochMicros);
             w.U16(m.ToldPing);
             w.U8(m.FreezeMask);
+            w.U8(m.Term);
             w.U8((byte)m.Final.Count);
             foreach (var f in m.Final)
             {
@@ -345,6 +362,7 @@ namespace OVS.Rollback.P2P
             w.I64(m.T3);
             w.U8((byte)(m.OffsetValid ? 1 : 0));
             w.I64(m.OffsetToCoordinator);
+            w.U8(m.Term);
             return w.ToArray();
         }
 
@@ -444,11 +462,11 @@ namespace OVS.Rollback.P2P
                 var frontiers = new uint[System.Numerics.BitOperations.PopCount(frozenMask)];
                 for (int f = 0; f < frontiers.Length; f++)
                     if (!r.U32(out frontiers[f])) return null;
-                if (!r.U16(out var lag)) return null;
-                nodes.Add(new MeshNodeStatus(node, seq, state, team, paths, frozenMask, frontiers, lag));
+                if (!r.U16(out var lag) || !r.U32(out var leftFrame) || !r.U8(out var beaconTerm) || !r.U32(out var beaconGeneration)) return null;
+                nodes.Add(new MeshNodeStatus(node, seq, state, team, paths, frozenMask, frontiers, lag, leftFrame, beaconTerm, beaconGeneration));
             }
-            // Nothing may follow the last record: a record of another layout (an older one without the frozen report or
-            // without the lag, or one whose frontiers disagree with its mask) must not decode to a guess.
+            // Nothing may follow the last record: a record of another layout (an older one without the frozen report, the
+            // lag, or the left frame and beacon held, or one whose frontiers disagree with its mask) must not decode to a guess.
             if (!r.AtEnd) return null;
             return new MeshStatusMessage(hash, from, nodes);
         }
@@ -458,14 +476,18 @@ namespace OVS.Rollback.P2P
             if (!IsP2P(d) || KindOf(d) != P2PMessageKind.MeshBeacon) return null;
             var r = new Reader(d[HeaderLength..]);
             if (!r.U64(out var hash) || !r.U16(out var coordinator) || !r.U32(out var generation) || !r.U8(out var mode) || !r.U8(out var started)
-                || !r.I64(out var epoch) || !r.U16(out var toldPing) || !r.U8(out var freezeMask) || !r.U8(out var count) || count > MaxMeshFinals) return null;
+                || !r.I64(out var epoch) || !r.U16(out var toldPing) || !r.U8(out var freezeMask) || !r.U8(out var term)
+                || !r.U8(out var count) || count > MaxMeshFinals) return null;
+            if (mode > MeshModes.CalledOff || term > MaxMeshTerm) return null;
             var finals = new List<MeshFinal>(count);
             for (int i = 0; i < count; i++)
             {
                 if (!r.U8(out var slot) || !r.U32(out var lastFrame)) return null;
                 finals.Add(new MeshFinal(slot, lastFrame));
             }
-            return new MeshBeaconMessage(hash, coordinator, generation, mode, started != 0, epoch, toldPing, freezeMask, finals);
+            // Nothing may follow the last final.
+            if (!r.AtEnd) return null;
+            return new MeshBeaconMessage(hash, coordinator, generation, mode, started != 0, epoch, toldPing, freezeMask, finals, term);
         }
 
         public static MeshInputsMessage? DecodeMeshInputs(ReadOnlySpan<byte> d)
@@ -494,8 +516,9 @@ namespace OVS.Rollback.P2P
             if (!IsP2P(d) || KindOf(d) != P2PMessageKind.MeshTime) return null;
             var r = new Reader(d[HeaderLength..]);
             if (!r.U64(out var hash) || !r.U16(out var from) || !r.U8(out var reply) || !r.I64(out var t1) || !r.I64(out var t2) || !r.I64(out var t3)
-                || !r.U8(out var offsetValid) || !r.I64(out var offset)) return null;
-            return new MeshTimeMessage(hash, from, reply != 0, t1, t2, t3, offsetValid != 0, offset);
+                || !r.U8(out var offsetValid) || !r.I64(out var offset) || !r.U8(out var term)) return null;
+            if (term > MaxMeshTerm || !r.AtEnd) return null;
+            return new MeshTimeMessage(hash, from, reply != 0, t1, t2, t3, offsetValid != 0, offset, term);
         }
 
         public static MeshLeaveMessage? DecodeMeshLeave(ReadOnlySpan<byte> d)

@@ -38,6 +38,10 @@ public class MeshProtocolTests
         ["time", new MeshTimeMessage(Hash, 4, true, long.MinValue, -1, long.MaxValue, true, -123_456_789_012L)],
         ["time-request", new MeshTimeMessage(Hash, 5, false, 1, 2, 3, false, 0)],
         ["leave", new MeshLeaveMessage(Hash, 7, uint.MaxValue)],
+        ["status-stepped-down", new MeshStatusMessage(Hash, 1, [Node(0, 1) with { State = (byte)(MeshState.Started | MeshState.GameLeft | MeshState.SteppedDown),
+            LeftFrame = uint.MaxValue, BeaconTerm = 7, BeaconGeneration = uint.MaxValue }, Node(8888, 0) with { LeftFrame = 1, BeaconTerm = 1, BeaconGeneration = 2 }])],
+        ["beacon-called-off", new MeshBeaconMessage(Hash, 3, 77, MeshModes.CalledOff, true, -5, 90, 0x03, [new MeshFinal(1, 500)], 7)],
+        ["time-term", new MeshTimeMessage(Hash, 6, true, 10, 20, 30, true, -40, 7)],
     ];
 
     private static byte[] Encode(object m) => m switch
@@ -71,22 +75,28 @@ public class MeshProtocolTests
     };
 
     [Fact]
-    public void The_kinds_are_8_to_12()
+    public void The_status_beacon_and_time_kinds_are_13_to_15()
     {
-        Assert.Equal(8, (byte)P2PMessageKind.MeshStatus);
-        Assert.Equal(9, (byte)P2PMessageKind.MeshBeacon);
+        Assert.Equal(13, (byte)P2PMessageKind.MeshStatus);
+        Assert.Equal(14, (byte)P2PMessageKind.MeshBeacon);
+        Assert.Equal(15, (byte)P2PMessageKind.MeshTime);
+    }
+
+    [Fact]
+    public void Inputs_and_leave_keep_their_numbers()
+    {
         Assert.Equal(10, (byte)P2PMessageKind.MeshInputs);
-        Assert.Equal(11, (byte)P2PMessageKind.MeshTime);
         Assert.Equal(12, (byte)P2PMessageKind.MeshLeave);
     }
 
     [Fact]
-    public void The_beacon_modes_are_0_to_3()
+    public void The_beacon_modes_are_0_to_4()
     {
         Assert.Equal(0, MeshModes.Deciding);
         Assert.Equal(1, MeshModes.Mesh);
         Assert.Equal(2, MeshModes.Host);
         Assert.Equal(3, MeshModes.Relay);
+        Assert.Equal(4, MeshModes.CalledOff);
     }
 
     [Theory]
@@ -122,6 +132,9 @@ public class MeshProtocolTests
                     Assert.Equal(s.Nodes[i].FrozenMask, b.Nodes[i].FrozenMask);
                     Assert.Equal(s.Nodes[i].FrozenFrontiers, b.Nodes[i].FrozenFrontiers);
                     Assert.Equal(s.Nodes[i].LagFrames, b.Nodes[i].LagFrames);
+                    Assert.Equal(s.Nodes[i].LeftFrame, b.Nodes[i].LeftFrame);
+                    Assert.Equal(s.Nodes[i].BeaconTerm, b.Nodes[i].BeaconTerm);
+                    Assert.Equal(s.Nodes[i].BeaconGeneration, b.Nodes[i].BeaconGeneration);
                 }
                 break;
             }
@@ -142,6 +155,7 @@ public class MeshProtocolTests
                     Assert.Equal(s.Final[i].Slot, b.Final[i].Slot);
                     Assert.Equal(s.Final[i].LastFrame, b.Final[i].LastFrame);
                 }
+                Assert.Equal(s.Term, b.Term);
                 break;
             }
             case MeshInputsMessage s:
@@ -172,6 +186,7 @@ public class MeshProtocolTests
                 Assert.Equal(s.T3, b.T3);
                 Assert.Equal(s.OffsetValid, b.OffsetValid);
                 Assert.Equal(s.OffsetToCoordinator, b.OffsetToCoordinator);
+                Assert.Equal(s.Term, b.Term);
                 break;
             }
             case MeshLeaveMessage s:
@@ -249,20 +264,21 @@ public class MeshProtocolTests
         const int afterFrom = P2PProtocol.HeaderLength + 8 + 2;
 
         var nodes = P2PProtocol.Encode(new MeshStatusMessage(Hash, 0, Enumerable.Range(0, 16).Select(i => Node(Index(i), 0)).ToList()));
-        var nodesOver = nodes.Concat(new byte[] { 1, 0, 2, 0, 0, 0, 1, 0xFF, 0, 0, 0, 0 }).ToArray();
+        var nodesOver = nodes.Concat(new byte[] { 1, 0, 2, 0, 0, 0, 1, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }).ToArray();
         nodesOver[afterFrom] = 17;
         yield return ["status nodes", nodes, nodesOver];
 
         var paths = P2PProtocol.Encode(new MeshStatusMessage(Hash, 0, [Node(0, 16)]));
-        // The 17th path goes before the record's last three bytes, its frozen mask (0) and its lag (0).
-        var pathsOver = paths[..^3].Concat(new byte[] { 9, 0, 1, 20, 0, 0, 0, 0 }).ToArray();
+        // The 17th path goes before the record's last twelve bytes: its frozen mask (0), its lag (0), its left frame (0),
+        // the term (0) and the generation (0) of the beacon it holds.
+        var pathsOver = paths[..^12].Concat(new byte[] { 9, 0, 1, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }).ToArray();
         pathsOver[afterFrom + 1 + 2 + 4 + 1 + 1] = 17;
         yield return ["status paths", paths, pathsOver];
 
         var finals = P2PProtocol.Encode(new MeshBeaconMessage(Hash, 0, 1, MeshModes.Mesh, true, 5, 60, 0,
             Enumerable.Range(0, 8).Select(i => new MeshFinal((byte)i, 10)).ToList()));
         var finalsOver = finals.Concat(new byte[] { 0, 10, 0, 0, 0 }).ToArray();
-        finalsOver[afterFrom + 4 + 1 + 1 + 8 + 2 + 1] = 9;
+        finalsOver[afterFrom + 4 + 1 + 1 + 8 + 2 + 1 + 1] = 9;
         yield return ["beacon finals", finals, finalsOver];
 
         var slots = P2PProtocol.Encode(new MeshInputsMessage(Hash, 0, new uint[8], 0, []));
@@ -292,7 +308,7 @@ public class MeshProtocolTests
     [Fact]
     public void A_message_over_a_datagram_makes_Encode_throw()
     {
-        // 16 records of 16 paths each: 19 + 16 * (12 + 16 * 5) = 1491 bytes with the header, over 1024.
+        // 16 records of 16 paths each: 19 + 16 * (21 + 16 * 5) = 1635 bytes with the header, over 1024.
         var m = new MeshStatusMessage(Hash, 0, Enumerable.Range(0, 16).Select(i => Node(Index(i), 16)).ToList());
         Assert.Throws<InvalidOperationException>(() => P2PProtocol.Encode(m));
     }
@@ -322,7 +338,8 @@ public class MeshProtocolTests
         Assert.Throws<ArgumentException>(() => P2PProtocol.Encode(new MeshStatusMessage(Hash, 1, [Frozen(Node(1, 0), 0b0111, [1u, 2u])])));
 
         var bytes = P2PProtocol.Encode(new MeshStatusMessage(Hash, 1, [Frozen(Node(1, 2), 0b0111, [1u, 2u, 3u])]));
-        int maskAt = bytes.Length - 2 - 1 - 3 * 4;
+        // Back from the end: the generation and term of the beacon held, the left frame, the lag, then the three frontiers.
+        int maskAt = bytes.Length - 4 - 1 - 4 - 2 - 1 - 3 * 4;
         Assert.Equal(0b0111, bytes[maskAt]);
 
         var fewer = (byte[])bytes.Clone();
@@ -354,7 +371,7 @@ public class MeshProtocolTests
         int at = afterCount;
         foreach (var n in nodes)
         {
-            int bytes = 2 + 4 + 1 + 1 + 1 + 5 * n.Paths.Count + 1 + 4 * n.FrozenFrontiers.Count + 2;
+            int bytes = 2 + 4 + 1 + 1 + 1 + 5 * n.Paths.Count + 1 + 4 * n.FrozenFrontiers.Count + 2 + 4 + 1 + 4;
             older.AddRange(current.Skip(at).Take(bytes - dropped));
             at += bytes;
         }
@@ -365,14 +382,16 @@ public class MeshProtocolTests
     [Fact]
     public void A_record_of_the_older_layout_decodes_to_null()
     {
-        // Two older layouts: before the lag (the records without their last two bytes) and before the frozen report too
-        // (without their last three, a mask of 0 and a lag of 0).
+        // Three older layouts: the released one, before the left frame and the beacon held (the records without their last
+        // nine bytes); before the lag too (without their last eleven); and before the frozen report too (without their
+        // last twelve, a mask of 0 and a lag of 0).
         foreach (int records in new[] { 1, 2, 3 })
         {
             var nodes = Enumerable.Range(0, records).Select(i => Node((ushort)i, 2)).ToList();
             Assert.NotNull(P2PProtocol.DecodeMeshStatus(P2PProtocol.Encode(new MeshStatusMessage(Hash, 1, nodes))));
-            Assert.Null(P2PProtocol.DecodeMeshStatus(OlderLayout(nodes, 2)));
-            Assert.Null(P2PProtocol.DecodeMeshStatus(OlderLayout(nodes, 3)));
+            Assert.Null(P2PProtocol.DecodeMeshStatus(OlderLayout(nodes, 9)));
+            Assert.Null(P2PProtocol.DecodeMeshStatus(OlderLayout(nodes, 11)));
+            Assert.Null(P2PProtocol.DecodeMeshStatus(OlderLayout(nodes, 12)));
         }
     }
 
@@ -410,9 +429,9 @@ public class MeshProtocolTests
                 uint seq = smallSeqs ? (uint)rng.Next(0, 8_888) : (uint)rng.NextInt64(0, 1L << 32);
                 nodes.Add(new MeshNodeStatus(Index(i), seq, state, (sbyte)rng.Next(-1, 2), paths, mask, frontiers));
             }
-            if (nodes.Sum(n => 12 + 5 * n.Paths.Count + 4 * n.FrozenFrontiers.Count) + 19 > P2PProtocol.MaxDatagram) continue;
+            if (nodes.Sum(n => 21 + 5 * n.Paths.Count + 4 * n.FrozenFrontiers.Count) + 19 > P2PProtocol.MaxDatagram) continue;
             tested++;
-            if (P2PProtocol.DecodeMeshStatus(OlderLayout(nodes, 2)) is null) continue;
+            if (P2PProtocol.DecodeMeshStatus(OlderLayout(nodes, 11)) is null) continue;
             if (decoded++ == 0) (firstRound, firstCount) = (round, count);
         }
         return (tested, decoded, firstRound, firstCount);
@@ -423,7 +442,8 @@ public class MeshProtocolTests
     {
         Assert.NotNull(P2PProtocol.DecodeMeshStatus(P2PProtocol.Encode(new MeshStatusMessage(Hash, 1, [Node(7, 1), Node(8888, 1)]))));
         Assert.Null(P2PProtocol.DecodeMeshStatus(P2PProtocol.Encode(new MeshStatusMessage(Hash, 1, [Node(8, 1)]))));
-        Assert.Null(P2PProtocol.DecodeMeshStatus(P2PProtocol.Encode(new MeshStatusMessage(Hash, 1, [Node(1, 1) with { State = 32 }]))));
+        Assert.NotNull(P2PProtocol.DecodeMeshStatus(P2PProtocol.Encode(new MeshStatusMessage(Hash, 1, [Node(1, 1) with { State = MeshState.SteppedDown }]))));
+        Assert.Null(P2PProtocol.DecodeMeshStatus(P2PProtocol.Encode(new MeshStatusMessage(Hash, 1, [Node(1, 1) with { State = 64 }]))));
         Assert.Null(P2PProtocol.DecodeMeshStatus(P2PProtocol.Encode(new MeshStatusMessage(Hash, 1,
             [Node(1, 0) with { Paths = [new MeshPathReport(2, 0, 20)] }]))));
     }
@@ -447,5 +467,118 @@ public class MeshProtocolTests
         Assert.Null(P2PProtocol.DecodeMeshTime(leave));
         Assert.NotNull(P2PProtocol.DecodeMeshLeave(leave));
         Assert.Null(P2PProtocol.DecodeMeshLeave(P2PProtocol.Encode(new KeepAliveMessage(Hash, 7))));
+    }
+
+    [Fact]
+    public void A_beacon_carries_its_term_and_called_off()
+    {
+        var m = new MeshBeaconMessage(Hash, 5, 1234, MeshModes.CalledOff, true, 987_654_321, 120, 0b0010_0001,
+            [new MeshFinal(0, 77), new MeshFinal(5, 4000)], 6);
+        var b = P2PProtocol.DecodeMeshBeacon(P2PProtocol.Encode(m))!;
+        Assert.NotNull(b);
+        Assert.Equal(m with { Final = b.Final }, b);
+        Assert.Equal(m.Final, b.Final);
+        Assert.Equal(MeshModes.CalledOff, b.Mode);
+        Assert.Equal(6, b.Term);
+    }
+
+    [Fact]
+    public void A_status_record_carries_stepped_down_the_left_frame_and_the_beacon_held()
+    {
+        var record = Frozen(Node(3, 2), 0b0100_0000, [321u]) with
+        {
+            State = (byte)(MeshState.GameConnected | MeshState.Started | MeshState.GameLeft | MeshState.SteppedDown),
+            LagFrames = 12, LeftFrame = 54_321, BeaconTerm = 5, BeaconGeneration = 0xDEADBEEF,
+        };
+        var back = P2PProtocol.DecodeMeshStatus(P2PProtocol.Encode(new MeshStatusMessage(Hash, 3, [record, Node(1, 0)])))!;
+        Assert.NotNull(back);
+        var b = back.Nodes[0];
+        Assert.Equal(record.Node, b.Node);
+        Assert.Equal(record.Seq, b.Seq);
+        Assert.Equal(record.State, b.State);
+        Assert.Equal(record.WinningTeam, b.WinningTeam);
+        Assert.Equal(record.Paths, b.Paths);
+        Assert.Equal(record.FrozenMask, b.FrozenMask);
+        Assert.Equal(record.FrozenFrontiers, b.FrozenFrontiers);
+        Assert.Equal(record.LagFrames, b.LagFrames);
+        Assert.Equal(54_321u, b.LeftFrame);
+        Assert.Equal(5, b.BeaconTerm);
+        Assert.Equal(0xDEADBEEFu, b.BeaconGeneration);
+        Assert.Equal(0u, back.Nodes[1].LeftFrame);
+        Assert.Equal(0, back.Nodes[1].BeaconTerm);
+        Assert.Equal(0u, back.Nodes[1].BeaconGeneration);
+    }
+
+    [Fact]
+    public void A_time_message_carries_its_term()
+    {
+        foreach (bool reply in new[] { false, true })
+        {
+            var m = new MeshTimeMessage(Hash, 2, reply, 111, 222, 333, reply, -444, 7);
+            Assert.Equal(m, P2PProtocol.DecodeMeshTime(P2PProtocol.Encode(m)));
+        }
+    }
+
+    [Fact]
+    public void A_beacon_with_trailing_bytes_is_refused()
+    {
+        foreach (var finals in new List<MeshFinal>[] { [], [new MeshFinal(2, 900), new MeshFinal(4, 1200)] })
+        {
+            var bytes = P2PProtocol.Encode(new MeshBeaconMessage(Hash, 1, 9, MeshModes.Mesh, true, 42, 80, 0, finals, 2));
+            Assert.NotNull(P2PProtocol.DecodeMeshBeacon(bytes));
+            Assert.Null(P2PProtocol.DecodeMeshBeacon(bytes.Append((byte)0).ToArray()));
+            Assert.Null(P2PProtocol.DecodeMeshBeacon(bytes.Concat(new byte[] { 3, 1, 0, 0, 0 }).ToArray()));
+        }
+        var time = P2PProtocol.Encode(new MeshTimeMessage(Hash, 1, false, 1, 2, 3, false, 0, 1));
+        Assert.NotNull(P2PProtocol.DecodeMeshTime(time));
+        Assert.Null(P2PProtocol.DecodeMeshTime(time.Append((byte)0).ToArray()));
+    }
+
+    [Fact]
+    public void A_beacon_with_an_unknown_mode_or_term_is_refused()
+    {
+        var ok = new MeshBeaconMessage(Hash, 1, 9, MeshModes.CalledOff, false, 0, 80, 0, [new MeshFinal(1, 10)], 7);
+        Assert.NotNull(P2PProtocol.DecodeMeshBeacon(P2PProtocol.Encode(ok)));
+        Assert.Null(P2PProtocol.DecodeMeshBeacon(P2PProtocol.Encode(ok with { Mode = 5 })));
+        Assert.Null(P2PProtocol.DecodeMeshBeacon(P2PProtocol.Encode(ok with { Mode = 255 })));
+        Assert.Null(P2PProtocol.DecodeMeshBeacon(P2PProtocol.Encode(ok with { Term = 8 })));
+        Assert.Null(P2PProtocol.DecodeMeshBeacon(P2PProtocol.Encode(ok with { Term = 255 })));
+        var time = new MeshTimeMessage(Hash, 1, true, 1, 2, 3, true, 4, 7);
+        Assert.NotNull(P2PProtocol.DecodeMeshTime(P2PProtocol.Encode(time)));
+        Assert.Null(P2PProtocol.DecodeMeshTime(P2PProtocol.Encode(time with { Term = 8 })));
+    }
+
+    /// <summary>A datagram as the released node (2026.12.13.04) wrote it: the header with <paramref name="kind"/>, then the body.</summary>
+    private static byte[] Released(byte kind, params byte[][] fields)
+    {
+        var d = new List<byte>(P2PProtocol.Magic.ToArray()) { P2PProtocol.Version, kind };
+        foreach (var f in fields) d.AddRange(f);
+        return d.ToArray();
+    }
+
+    private static byte[] Le(ulong v, int bytes) => Enumerable.Range(0, bytes).Select(i => (byte)(v >> (8 * i))).ToArray();
+
+    [Fact]
+    public void The_released_status_beacon_and_time_are_not_mesh_messages_here()
+    {
+        // Status (kind 8): hash, from, one record: node, seq, state, team, no paths, no frozen slot, lag.
+        var status = Released(8, Le(Hash, 8), Le(1, 2), [1],
+            Le(1, 2), Le(1001, 4), [MeshState.GameConnected | MeshState.Started], [0xFF], [0], [0], Le(0, 2));
+        // Beacon (kind 9): hash, coordinator, generation, mode, started, epoch, told ping, freeze mask, no finals.
+        var beacon = Released(9, Le(Hash, 8), Le(0, 2), Le(5, 4), [MeshModes.Mesh], [1], Le(123_456, 8), Le(80, 2), [0], [0]);
+        // Time (kind 11): hash, from, reply, t1, t2, t3, offset valid, offset.
+        var time = Released(11, Le(Hash, 8), Le(2, 2), [1], Le(10, 8), Le(20, 8), Le(30, 8), [1], Le(40, 8));
+        Assert.Equal(P2PProtocol.HeaderLength + 8 + 2 + 1 + 2 + 4 + 1 + 1 + 1 + 1 + 2, status.Length);
+        Assert.Equal(P2PProtocol.HeaderLength + 8 + 2 + 4 + 1 + 1 + 8 + 2 + 1 + 1, beacon.Length);
+        Assert.Equal(P2PProtocol.HeaderLength + 8 + 2 + 1 + 8 + 8 + 8 + 1 + 8, time.Length);
+        P2PMessageKind[] current = [P2PMessageKind.MeshStatus, P2PMessageKind.MeshBeacon, P2PMessageKind.MeshTime];
+        foreach (var d in new[] { status, beacon, time })
+        {
+            Assert.True(P2PProtocol.IsP2P(d));
+            Assert.DoesNotContain(P2PProtocol.KindOf(d), current);
+            Assert.Null(P2PProtocol.DecodeMeshStatus(d));
+            Assert.Null(P2PProtocol.DecodeMeshBeacon(d));
+            Assert.Null(P2PProtocol.DecodeMeshTime(d));
+        }
     }
 }

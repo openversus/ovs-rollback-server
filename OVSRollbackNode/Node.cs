@@ -99,13 +99,25 @@ namespace OVS.Rollback.Node
             public bool MeshLeft;
             public TimeSpan MeshLeftAt;
             public TimeSpan? MeshFixedAt;
-            /// <summary>Out of the match, or held too long: the game's datagrams are no longer delivered.</summary>
+            /// <summary>Kicked (cut off, called off, out of the match) or held too long: the game's datagrams are no longer delivered, and AbandonMesh has been called.</summary>
             public bool MeshStopServing;
+            /// <summary>This match's vanish limit in microseconds, as given to the session.</summary>
+            public long MeshVanishMicros;
+            /// <summary>Whether the game is kicked, decided once (MeshNodeRules.KickGame) when the first of cut off, called off or out of the match is seen; null before.</summary>
+            public bool? MeshKick;
+            /// <summary>Cut off, called off and out of the match, each acted on once.</summary>
+            public bool MeshCutOffActed, MeshCalledOffActed, MeshOutOfMatchActed;
+            /// <summary>When the call-off was acted on: the session ends two seconds later (its beacon repeated), like a finished match.</summary>
+            public TimeSpan? MeshCalledOffAt;
+            /// <summary>The end-of-match notice has been posted (MeshNodeRules.PostEndOfMatch): once per session.</summary>
+            public bool MeshEndPosted;
+            /// <summary>The acting coordinator as last seen; null before the first look.</summary>
+            public ushort? MeshCoordinatorSeen;
             public TimeSpan NextHoldSample, HoldSince;
             public bool InHold;
             public uint HoldLargestGap;
-            /// <summary>Freeze bits as last polled, every freeze bit ever seen, and the slots whose fix has been logged.</summary>
-            public byte MeshFreezeLast, MeshFreezeSeen, MeshFixedLogged;
+            /// <summary>Freeze bits as last polled, and the slots whose fix has been logged.</summary>
+            public byte MeshFreezeLast, MeshFixedLogged;
         }
 
         /// <summary>An engine event of a mesh match, queued from the engine's threads and handled on the node's loop thread.</summary>
@@ -936,7 +948,9 @@ namespace OVS.Rollback.Node
                     string.Equals(rift.PingParitySource, "Median", StringComparison.OrdinalIgnoreCase), rift.PingParityMedianWindowMs * 1_000L, rift.PingAlpha,
                     (slowest, sum, count) => PingParity.Told(slowest, sum, count, rift, tickIntervalMs),
                     (last, missed) => InputPredictor.Predict(last, missed, grace),
-                    s.MeshFrameMicros);
+                    s.MeshFrameMicros,
+                    MinPlayers: _settings.MeshMinPlayers);
+                s.MeshVanishMicros = vanishMicros;
                 s.Mesh = new MeshSession(options, NowMicros());
             }
             catch (ArgumentException e)
@@ -1064,11 +1078,20 @@ namespace OVS.Rollback.Node
                     _log.LogInformation("Match {Match}: every game is told a ping of {Told} ms", id, told);
                 }
             }
-            // Freezes and fixes, logged on change only. A fix "after a freeze" is one whose freeze bit this node saw.
+            // A change of the acting coordinator (a takeover), logged; the first look only notes it.
+            ushort acting = mesh.ActingCoordinator;
+            if (s.MeshCoordinatorSeen is { } seen && seen != acting)
+            {
+                if (acting == s.MyIndex)
+                    _log.LogInformation("Match {Match}: this node takes over as coordinator (term {Term})", id, mesh.Term);
+                else
+                    _log.LogInformation("Match {Match}: player {K} is now the coordinator (term {Term})", id, acting, mesh.Term);
+            }
+            s.MeshCoordinatorSeen = acting;
+            // Freezes and fixes, logged on change only. A fix "after a freeze" is one of a slot the session ever held frozen.
             byte freeze = mesh.FreezeMask;
             byte appeared = (byte)(freeze & ~s.MeshFreezeLast);
             s.MeshFreezeLast = freeze;
-            s.MeshFreezeSeen |= freeze;
             for (int slot = 0; slot < 8; slot++)
             {
                 byte bit = (byte)(1 << slot);
@@ -1077,9 +1100,8 @@ namespace OVS.Rollback.Node
                 if ((s.MeshFixedLogged & bit) == 0 && mesh.TryGetFixed(slot, out uint lastFrame))
                 {
                     s.MeshFixedLogged |= bit;
-                    bool afterFreeze = (s.MeshFreezeSeen & bit) != 0;
                     _log.LogInformation("Match {Match}: player {Slot}'s last frame is fixed at {Frame} (after {Cause})", id, slot, lastFrame,
-                        afterFreeze ? "a freeze" : "a leave, as far as this node saw");
+                        MeshNodeRules.FixCause((mesh.EverFrozenMask & bit) != 0));
                 }
             }
 
@@ -1094,7 +1116,7 @@ namespace OVS.Rollback.Node
                 {
                     double ms = (stepped - s.MeshEpochStepped) / 1000.0;
                     s.MeshEpochStepped = stepped;
-                    if (coordinator)
+                    if (mesh.IsActingCoordinator)
                         _log.LogInformation("Match {Match}: every player's game is behind the frame clock; frame 0 moves {Ms:F1} ms later for every node", id, ms);
                     else
                         _log.LogDebug("Match {Match}: the coordinator moved frame 0 {Ms:F1} ms later", id, ms);
@@ -1141,15 +1163,67 @@ namespace OVS.Rollback.Node
                 }
             }
 
+            if (s.MeshFixedAt is null && mesh.AllPlayersFixed)
+            {
+                s.MeshFixedAt = now;
+                _log.LogInformation("Match {Match}: every player's last frame is fixed", id);
+            }
+            // The end-of-match notice, once, read before the kicks below change anything: the acting coordinator when every
+            // player is fixed or the match is called off, a cut-off node only when the match is over for everyone.
+            if (MeshNodeRules.PostEndOfMatch(mesh.IsActingCoordinator, mesh.AllPlayersFixed, mesh.CalledOff, mesh.CutOff,
+                    mesh.MatchOverAtCutOff, mesh.OutOfMatch, s.MeshEndPosted))
+            {
+                s.MeshEndPosted = true;
+                // What the engine posts at the end of a match it hosts (RollbackServer's SendEndMatchAsync call).
+                _log.LogInformation("Match {Match}: telling the server the match ended", id);
+                _ = Singletons.SharedHTTPHelper.SendEndMatchAsync(id, s.Key);
+            }
+
+            // Cut off, called off, out of the match: whether the game is kicked is decided once, at the first of them; each
+            // is acted on once. A match that ended for everyone is left to its game (no Kick, still answered).
+            if (s.MeshKick is null && (mesh.CutOff || mesh.CalledOff || mesh.OutOfMatch))
+            {
+                s.MeshKick = MeshNodeRules.KickGame(mesh.CutOff, mesh.CalledOff, mesh.OutOfMatch, mesh.EveryPlayerReportedTheEnd);
+                if (s.MeshKick == false)
+                    _log.LogInformation("Match {Match}: the match ended for every player; the game is left to finish", id);
+            }
+            if (mesh.OutOfMatch && !s.MeshOutOfMatchActed)
+            {
+                s.MeshOutOfMatchActed = true;
+                if (s.MeshKick == true)
+                {
+                    _log.LogInformation("Match {Match}: this node is out of the match (its slot was fixed below what its game was told); no longer answering the game", id);
+                    // The slot is already fixed: no leave to send.
+                    KickMeshGame(s, now, leaveWhy: null);
+                }
+            }
+            if (mesh.CutOff && !s.MeshCutOffActed)
+            {
+                s.MeshCutOffActed = true;
+                if (s.MeshKick == true)
+                {
+                    _log.LogWarning("Match {Match}: this node has heard no other player for {Seconds:F1} s; it is the one cut off, and its game is sent a Kick",
+                        id, s.MeshVanishMicros / 1_000_000.0);
+                    KickMeshGame(s, now, "cut off");
+                }
+            }
+            if (mesh.CalledOff && !s.MeshCalledOffActed)
+            {
+                s.MeshCalledOffActed = true;
+                s.MeshCalledOffAt = now;
+                if (s.MeshKick == true)
+                {
+                    _log.LogWarning("Match {Match}: the match is called off: fewer than {Min} players are accounted for; its game is sent a Kick",
+                        id, mesh.MinimumPlayers);
+                    KickMeshGame(s, now, "called off");
+                }
+            }
+
+            // Held too long: give up, unless the match ended for everyone (its game is left to finish).
             if (!s.MeshStopServing)
             {
-                if (mesh.OutOfMatch)
-                {
-                    // The slot is already fixed: no leave to send.
-                    s.MeshStopServing = true;
-                    _log.LogInformation("Match {Match}: this node is out of the match (its slot was fixed below what its game was told); no longer answering the game", id);
-                }
-                else if (MeshHold.GiveUp(heldSeconds, heldFrames, Math.Max(1, _settings.MeshHoldAbandonSeconds), s.MeshFrameMicros))
+                if (MeshNodeRules.GiveUpGame(MeshHold.GiveUp(heldSeconds, heldFrames, Math.Max(1, _settings.MeshHoldAbandonSeconds), s.MeshFrameMicros),
+                        mesh.EveryPlayerReportedTheEnd))
                 {
                     s.MeshStopServing = true;
                     // This line closes the open hold: the hold sample logs nothing more.
@@ -1163,26 +1237,31 @@ namespace OVS.Rollback.Node
                 }
             }
 
-            if (s.MeshFixedAt is null && mesh.AllPlayersFixed)
-            {
-                s.MeshFixedAt = now;
-                _log.LogInformation("Match {Match}: every player's last frame is fixed", id);
-                if (coordinator)
-                {
-                    // What the engine posts at the end of a match it hosts (RollbackServer's SendEndMatchAsync call); once.
-                    _log.LogInformation("Match {Match}: telling the server the match ended", id);
-                    _ = Singletons.SharedHTTPHelper.SendEndMatchAsync(id, s.Key);
-                }
-            }
-
-            // A session whose game has left lives on to carry and forward, until every player is fixed (and the beacon
-            // that says so has had two seconds of repeats) or the game timeout after the leave.
+            // A session whose game has left lives on to carry and forward, until every player is fixed or the match is
+            // called off (and the beacon that says so has had two seconds of repeats), or the game timeout after the leave.
             var gameTimeout = TimeSpan.FromSeconds(Math.Max(10, _settings.GameTimeoutSeconds));
-            if (s.MeshLeft && ((s.MeshFixedAt is { } fixedAt && now - fixedAt >= TimeSpan.FromSeconds(2)) || now - s.MeshLeftAt >= gameTimeout))
+            bool fixedLongEnough = s.MeshFixedAt is { } fixedAt && now - fixedAt >= TimeSpan.FromSeconds(2);
+            bool calledOffLongEnough = s.MeshCalledOffAt is { } calledOffAt && now - calledOffAt >= TimeSpan.FromSeconds(2);
+            if (s.MeshLeft && (fixedLongEnough || calledOffLongEnough || now - s.MeshLeftAt >= gameTimeout))
             {
-                _log.LogInformation("Match {Match}: the mesh session ends ({Why})", id, s.MeshFixedAt is not null ? "every player is fixed" : "the game timeout after the leave");
+                string why = fixedLongEnough ? "every player is fixed" : calledOffLongEnough ? "the match is called off" : "the game timeout after the leave";
+                _log.LogInformation("Match {Match}: the mesh session ends ({Why})", id, why);
                 _session = null;
             }
+        }
+
+        /// <summary>
+        /// Sends the local game the Kick (cut off, called off, out of the match): first no longer delivering its datagrams,
+        /// as AbandonMesh requires, then the Kick, then (cut off, called off) the leave. Kicks once per session.
+        /// </summary>
+        private void KickMeshGame(Session s, TimeSpan now, string? leaveWhy)
+        {
+            if (!s.MeshStopServing)
+            {
+                s.MeshStopServing = true;
+                _engine.AbandonMesh(s.MatchId);
+            }
+            if (leaveWhy is not null) LeaveMesh(s, now, leaveWhy);
         }
 
         private void FlushMesh(Session s, MeshSession mesh)

@@ -150,5 +150,17 @@ namespace OVS.Rollback.P2P
             }
             return best;
         }
+
+        /// <summary>
+        /// The order of coordinators (stage 2 spec, "Terms used below"): the config's host first, then the other players
+        /// by ascending index. A node's place is its position here; the place of whoever speaks as coordinator is the
+        /// beacon's term. Spectators are never in it.
+        /// </summary>
+        public static IReadOnlyList<ushort> SuccessionOrder(ushort host, IEnumerable<ushort> players)
+        {
+            var order = new List<ushort> { host };
+            order.AddRange(players.Where(p => p != host && p < P2PProtocol.FirstSpectatorIndex).Distinct().OrderBy(p => p));
+            return order;
+        }
     }
 }

@@ -25,6 +25,10 @@ public class MeshFinalityTests
         return sim;
     }
 
+    private static readonly ushort[] Five = [0, 1, 2, 3, 4];
+
+    private static MeshSimulation NewFive(int seed = 1) => new(seed, players: Five, teamSlots: 5);
+
     private static void RunUntilFrame(MeshSimulation sim, ushort node, uint frame) =>
         sim.RunUntil(() => sim.ByIndex[node].NextFrame > frame, 20 * S, $"node {node} reaching frame {frame}");
 
@@ -162,14 +166,42 @@ public class MeshFinalityTests
         sim.AssertAgreement();
     }
 
+    /// <summary>
+    /// Five players: node 3 never gets a beacon (every one sent to it is lost), so it never freezes slot 4 and never
+    /// reports it, while it is heard as before. VanishMicros into the round it is frozen in turn (three players are left
+    /// in contact without it) and both slots are fixed.
+    /// </summary>
+    [Fact]
+    public void A_node_that_never_reports_frozen_is_frozen_too()
+    {
+        var sim = NewFive();
+        sim.RunUntil(() => sim.AllStarted, 4 * S, "the start");
+        sim.Run(3 * S);
+        sim.Tamper = (_, to, datagram) => to == 3 && P2PProtocol.KindOf(datagram) == P2PMessageKind.MeshBeacon ? null : datagram;
+        sim.Kill(4);
+
+        sim.RunUntil(() => FixedEverywhere(sim, [0, 1, 2], 4) && FixedEverywhere(sim, [0, 1, 2], 3), 3 * Vanish, "slots 3 and 4 fixed on nodes 0 to 2");
+        foreach (int slot in new[] { 3, 4 })
+            foreach (ushort i in new ushort[] { 1, 2 })
+                Assert.Equal(sim.Session(0).Log.FixedAt(slot), sim.Session(i).Log.FixedAt(slot));
+        sim.Run(3 * S);
+        foreach (ushort i in new ushort[] { 0, 1, 2 })
+        {
+            Assert.False(sim.Session(i).OutOfMatch, $"node {i} is out");
+            Assert.False(sim.Session(i).CalledOff, $"node {i} called the match off");
+        }
+        // Node 3 never hears the fixes: its game was told its own frames past the fix of slot 3.
+        sim.AssertAgreement(3);
+    }
+
     /// <param name="sendsOnly">
-    /// True: node 2 stops receiving but still sends, so the coordinator never finds it silent and only the rule "not
-    /// reported frozen within VanishMicros" freezes it. False: all its links go down (it vanishes as well).
+    /// True: node 2 stops receiving but still sends: it finds itself cut off and steps down, so it is not a clean leaver.
+    /// False: all its links go down (it vanishes as well). Either way two are left in contact: called off.
     /// </param>
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void A_node_that_never_reports_frozen_is_frozen_too(bool sendsOnly)
+    public void A_node_that_never_reports_frozen_with_four_is_called_off(bool sendsOnly)
     {
         var sim = StartedFour();
         sim.Run(3 * S);
@@ -178,14 +210,14 @@ public class MeshFinalityTests
         if (sendsOnly) sim.SetInbound(2, false);
         else sim.SetNodeLinks(2, false);
 
-        sim.RunUntil(() => FixedEverywhere(sim, [0, 1], 3) && FixedEverywhere(sim, [0, 1], 2), 3 * Vanish, "slots 2 and 3 fixed on nodes 0 and 1");
-        foreach (int slot in new[] { 2, 3 })
-            Assert.Equal(sim.Session(0).Log.FixedAt(slot), sim.Session(1).Log.FixedAt(slot));
-        sim.Run(3 * S);
-        Assert.False(sim.Session(0).OutOfMatch);
-        Assert.False(sim.Session(1).OutOfMatch);
-        // Node 2 never hears the fixes: its game was told its own frames past the fix of slot 2, so it is out.
-        sim.AssertAgreement(2);
+        sim.RunUntil(() => sim.Session(0).CalledOff && sim.Session(1).CalledOff && sim.Session(2).CutOff, 3 * Vanish,
+            "the match called off on nodes 0 and 1, node 2 cut off");
+        sim.Run(1 * S);
+        foreach (ushort i in new ushort[] { 0, 1 })
+            foreach (int slot in new[] { 2, 3 })
+                Assert.False(sim.Session(i).Log.IsFixed(slot), $"node {i} fixed slot {slot}");
+        // Nothing was fixed: what each held before leaving the match is compared.
+        sim.AssertAgreement();
     }
 
     [Fact]
@@ -473,9 +505,11 @@ public class MeshFinalityTests
             return;
         }
 
-        // Node 1 gets slot 3 in 20 ms, node 2 in 45 ms, the coordinator in 70 ms: each holds less than the one before.
-        var sim = new MeshSimulation(1);
+        // Five players, so the match goes on without nodes 3 and 1. Node 1 gets slot 3 in 20 ms, node 2 in 45 ms, the
+        // coordinator (and node 4) in 70 ms: each holds less than the one before.
+        var sim = NewFive();
         sim.LinkOf(3, 0).MinDelay = sim.LinkOf(3, 0).MaxDelay = 70 * Ms;
+        sim.LinkOf(3, 4).MinDelay = sim.LinkOf(3, 4).MaxDelay = 70 * Ms;
         sim.LinkOf(3, 2).MinDelay = sim.LinkOf(3, 2).MaxDelay = 45 * Ms;
         sim.Tamper = (from, to, datagram) =>
             from != 3 && to != 3 && !sim.Session(to).Log.IsFrozen(3) ? WithoutSlot(datagram, 3) : datagram;
@@ -488,12 +522,12 @@ public class MeshFinalityTests
         sim.Kill(1);
         Assert.True(reported > sim.Session(0).Log.Frontier(3), "the coordinator already held what node 1 reported");
 
-        sim.RunUntil(() => FixedEverywhere(sim, [0, 2], 3), 3 * Vanish, "slot 3 fixed on nodes 0 and 2");
+        sim.RunUntil(() => FixedEverywhere(sim, [0, 2, 4], 3), 3 * Vanish, "slot 3 fixed on nodes 0, 2 and 4");
         Assert.True(sim.Session(0).Log.FixedAt(3) < reported);
         // Node 2's frames past what the coordinator had are part of the fix: it fetched them before fixing.
         Assert.True(sim.Session(0).Log.FixedAt(3) > coordinatorAtKill, $"fixed at {sim.Session(0).Log.FixedAt(3)}, the coordinator held {coordinatorAtKill}");
         sim.Run(3 * S);
-        AssertFedPastTheFix(sim, [0, 2], 3);
+        AssertFedPastTheFix(sim, [0, 2, 4], 3);
         sim.AssertAgreement();
     }
 
@@ -502,7 +536,10 @@ public class MeshFinalityTests
     {
         var sim = SpectatorAheadScenario(true, out var took);
         SpectatorAheadScenario(false, out var tookWithout);
-        Assert.True(took <= tookWithout + 100 * Ms, $"the fix took {took / 1000} ms with the spectator, {tookWithout / 1000} ms without");
+        // The spectator does not count in the round; it only relays: node 3's last record, lost in flight on node 3's slow
+        // direct links, reaches the coordinator in the spectator's table up to a status interval (250 ms) and a trip later,
+        // and a newer record by any route is contact.
+        Assert.True(took <= tookWithout + 300 * Ms, $"the fix took {took / 1000} ms with the spectator, {tookWithout / 1000} ms without");
 
         sim.Run(1 * S);
         Assert.True(sim.Session(8888).OutOfMatch, "the spectator that was ahead is still in");
@@ -537,11 +574,37 @@ public class MeshFinalityTests
     /// what node 2 handed its engine. Its own slot is fixed at exactly its frontier, so only the new rule finds it.
     /// </summary>
     [Fact]
-    public void A_node_that_handed_on_a_frame_past_a_fix_is_out()
+    public void A_node_that_handed_on_a_frame_past_a_fix_with_four_is_called_off()
     {
         var sim = new MeshSimulation(1);
         sim.LinkOf(3, 0).MinDelay = sim.LinkOf(3, 0).MaxDelay = 70 * Ms;
         sim.LinkOf(3, 1).MinDelay = sim.LinkOf(3, 1).MaxDelay = 70 * Ms;
+        sim.Tamper = (from, to, datagram) =>
+            from != 3 && to != 3 && !sim.Session(to).Log.IsFrozen(3) ? WithoutSlot(datagram, 3) : datagram;
+        sim.RunUntil(() => sim.AllStarted, 3 * S, "the start");
+        sim.Run(2 * S);
+        sim.StopAfter(2, sim.ByIndex[2].NextFrame - 1);
+        sim.Run(1 * S);
+        sim.Kill(3);
+        sim.SetOutbound(2, false);
+
+        // Two players lost together leave two in contact: called off, nothing fixed. Node 2 still receives the beacon.
+        sim.RunUntil(() => new ushort[] { 0, 1, 2 }.All(i => sim.Session(i).CalledOff), Vanish + 1 * S, "the match called off on nodes 0 to 2");
+        sim.Run(1 * S);
+        foreach (ushort i in new ushort[] { 0, 1, 2 })
+            foreach (int slot in new[] { 2, 3 })
+                Assert.False(sim.Session(i).Log.IsFixed(slot), $"node {i} fixed slot {slot}");
+        sim.AssertAgreement();
+    }
+
+    /// <summary>The same with five players (node 4 gets slot 3 as late as the coordinator): three are left, so both are fixed.</summary>
+    [Fact]
+    public void A_node_that_handed_on_a_frame_past_a_fix_is_out()
+    {
+        var sim = NewFive();
+        sim.LinkOf(3, 0).MinDelay = sim.LinkOf(3, 0).MaxDelay = 70 * Ms;
+        sim.LinkOf(3, 1).MinDelay = sim.LinkOf(3, 1).MaxDelay = 70 * Ms;
+        sim.LinkOf(3, 4).MinDelay = sim.LinkOf(3, 4).MaxDelay = 70 * Ms;
         sim.Tamper = (from, to, datagram) =>
             from != 3 && to != 3 && !sim.Session(to).Log.IsFrozen(3) ? WithoutSlot(datagram, 3) : datagram;
         sim.RunUntil(() => sim.AllStarted, 3 * S, "the start");
@@ -558,12 +621,17 @@ public class MeshFinalityTests
         Assert.True(log2.Frontier(3) > log2.FixedAt(3), $"node 2 holds slot 3 to {log2.Frontier(3)}, fixed at {log2.FixedAt(3)}");
         Assert.True(sim.Session(2).OutOfMatch, "node 2 handed on frames of slot 3 past the fix and is still in");
         sim.Run(2 * S);
-        foreach (ushort i in new ushort[] { 0, 1 }) Assert.False(sim.Session(i).OutOfMatch);
+        foreach (ushort i in new ushort[] { 0, 1, 4 }) Assert.False(sim.Session(i).OutOfMatch);
         sim.AssertAgreement(2);
     }
 
+    /// <summary>
+    /// Node 2 exits (its node stops 1 s after the leave) while its frames never arrive. The leave stays pending until
+    /// the vanish limit has passed since it was first seen, then a freeze round for slot 2 settles it below its frame:
+    /// about 1 s before node 2's silence would reach the limit.
+    /// </summary>
     [Fact]
-    public void A_leave_whose_frames_never_arrive_is_settled_by_the_vanish_rule()
+    public void A_leave_whose_frames_never_arrive_is_settled_by_its_own_round()
     {
         var sim = StartedFour();
         sim.Run(3 * S);
@@ -571,6 +639,7 @@ public class MeshFinalityTests
         sim.Tamper = (from, _, datagram) => from == 2 && P2PProtocol.KindOf(datagram) == P2PMessageKind.MeshInputs ? null : datagram;
         sim.Run(300 * Ms);
         sim.Exit(2);
+        long left = sim.Now;
         uint last = sim.ByIndex[2].LeftFrame;
         sim.Run(500 * Ms);
         Assert.True(sim.Session(0).LeavePending(2), "the coordinator does not hold the leave as pending");
@@ -578,6 +647,7 @@ public class MeshFinalityTests
         Assert.True(sim.Session(0).Log.Frontier(2) < last);
 
         sim.RunUntil(() => FixedEverywhere(sim, [0, 1, 3], 2), 2 * Vanish, "slot 2 fixed on the survivors");
+        Assert.True(sim.Now - left < Vanish + 500 * Ms, $"fixed {(sim.Now - left) / 1000} ms after the leave: not by the leave's own round");
         Assert.True(sim.Session(0).Log.FixedAt(2) < last);
         sim.Run(3 * S);
         AssertFedPastTheFix(sim, [0, 1, 3], 2);
@@ -619,7 +689,7 @@ public class MeshFinalityTests
     /// (which handed its engine frames past that) is out.
     /// </summary>
     [Fact]
-    public void A_report_the_coordinator_cannot_fetch_drops_its_node()
+    public void A_report_the_coordinator_cannot_fetch_with_four_is_called_off()
     {
         var sim = new MeshSimulation(1);
         sim.SetPair(0, 3, false);
@@ -631,14 +701,37 @@ public class MeshFinalityTests
         sim.Run(3 * S);
         sim.Kill(2);
 
+        sim.RunUntil(() => sim.Session(0).ReportsFrozen(3, 2, out _), Vanish + 1 * S, "node 3 reporting slot 2 frozen");
+        // Dropping node 3 as well would leave two: the backstop calls the match off instead, and nothing is fixed.
+        sim.RunUntil(() => new ushort[] { 0, 1, 3 }.All(i => sim.Session(i).CalledOff), 3 * Vanish, "the match called off on nodes 0, 1 and 3");
+        sim.Run(1 * S);
+        foreach (ushort i in new ushort[] { 0, 1, 3 }) Assert.False(sim.Session(i).Log.IsFixed(2), $"node {i} fixed slot 2");
+        sim.AssertAgreement();
+    }
+
+    /// <summary>The same with five players (node 4 gets slot 2 as late as the coordinator): three are left without node 3, so it is dropped.</summary>
+    [Fact]
+    public void A_report_the_coordinator_cannot_fetch_drops_its_node()
+    {
+        var sim = NewFive();
+        sim.SetPair(0, 3, false);
+        sim.LinkOf(2, 0).MinDelay = sim.LinkOf(2, 0).MaxDelay = 70 * Ms;
+        sim.LinkOf(2, 1).MinDelay = sim.LinkOf(2, 1).MaxDelay = 70 * Ms;
+        sim.LinkOf(2, 4).MinDelay = sim.LinkOf(2, 4).MaxDelay = 70 * Ms;
+        sim.Tamper = (from, to, datagram) =>
+            from != 2 && to != 2 && !sim.Session(to).Log.IsFrozen(2) ? WithoutSlot(datagram, 2) : datagram;
+        sim.RunUntil(() => sim.AllStarted, 4 * S, "the start");
+        sim.Run(3 * S);
+        sim.Kill(2);
+
         uint reported = 0;
         sim.RunUntil(() => sim.Session(0).ReportsFrozen(3, 2, out reported), Vanish + 1 * S, "node 3 reporting slot 2 frozen");
-        sim.RunUntil(() => FixedEverywhere(sim, [0, 1], 2), 3 * Vanish, "slot 2 fixed on nodes 0 and 1");
+        sim.RunUntil(() => FixedEverywhere(sim, [0, 1, 4], 2), 3 * Vanish, "slot 2 fixed on nodes 0, 1 and 4");
         Assert.True(sim.Session(0).Log.FixedAt(2) < reported, $"fixed at {sim.Session(0).Log.FixedAt(2)}, node 3 reported {reported}");
         sim.RunUntil(() => sim.Session(3).OutOfMatch, 3 * Vanish, "node 3 out of the match");
         sim.Run(3 * S);
-        AssertFedPastTheFix(sim, [0, 1], 2);
-        foreach (ushort i in new ushort[] { 0, 1 }) Assert.False(sim.Session(i).OutOfMatch);
+        AssertFedPastTheFix(sim, [0, 1, 4], 2);
+        foreach (ushort i in new ushort[] { 0, 1, 4 }) Assert.False(sim.Session(i).OutOfMatch);
         sim.AssertAgreement(3);
     }
 

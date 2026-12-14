@@ -25,6 +25,9 @@
 #                          OUTPUT in each); the players never send UDP to each other, so this cuts only the node-to-node
 #                          path. Their traffic with the rendezvous, the relay and the stack is untouched.
 #   p2p-bench.sh uncut A B remove those rules
+#   p2p-bench.sh deafen N  drop every UDP datagram arriving in player N's namespace from each other running player's
+#                          address (iptables INPUT only, in one call): N's node hears no peer but still sends to them.
+#   p2p-bench.sh deafen N off   remove those rules
 #   p2p-bench.sh kill N    SIGKILL node N's container (a vanished node); its player keeps running, and the stopped
 #                          container keeps its log until down.
 #
@@ -181,13 +184,26 @@ case "${1:-}" in
     in_netns "$b" "iptables $op OUTPUT -p udp -d $ipa -j DROP && iptables $op INPUT -p udp -s $ipa -j DROP"
     echo "$1 $a ($ipa) <-> $b ($ipb): UDP"
     ;;
+  deafen)
+    n=${2:?player number}
+    op=-I; [ "${3:-}" = off ] && op=-D
+    rules=""
+    for name in $(docker ps --format '{{.Names}}' --filter "name=^ovs-synthetic-"); do
+      other=${name#ovs-synthetic-}
+      [ "$other" = "$n" ] && continue
+      rules="$rules iptables $op INPUT -p udp -s $(address "$other") -j DROP &&"
+    done
+    [ -n "$rules" ] || { echo "deafen $n: no other player runs" >&2; exit 1; }
+    in_netns "$n" "$rules iptables -S INPUT"
+    echo "deafen $n${3:+ $3}: UDP in from every other player"
+    ;;
   kill)
     n=${2:?player number}
     docker kill "$IMAGE-$n" >/dev/null
     echo "node $n killed (player $n still runs)"
     ;;
   *)
-    sed -n '2,48p' "$0"
+    sed -n '2,51p' "$0"
     exit 1
     ;;
 esac
