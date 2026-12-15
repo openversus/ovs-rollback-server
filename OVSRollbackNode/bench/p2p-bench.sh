@@ -25,13 +25,21 @@
 #                          OUTPUT in each); the players never send UDP to each other, so this cuts only the node-to-node
 #                          path. Their traffic with the rendezvous, the relay and the stack is untouched.
 #   p2p-bench.sh uncut A B remove those rules
+#   p2p-bench.sh deafen N  drop every UDP datagram arriving in player N's namespace from each other running player's
+#                          address (iptables INPUT only, in one call): N's node hears no peer but still sends to them.
+#   p2p-bench.sh deafen N off   remove those rules
+#   p2p-bench.sh mute N    the mirror of deafen: drop every UDP datagram leaving player N's namespace for each other
+#                          running player's address (iptables OUTPUT only, in one call): N's node hears its peers, they hear nothing from it.
+#   p2p-bench.sh mute N off     remove those rules
 #   p2p-bench.sh kill N    SIGKILL node N's container (a vanished node); its player keeps running, and the stopped
 #                          container keeps its log until down.
 #
 # Fallback test: NO_RDV=1 RELAY=<gateway>:57000 p2p-bench.sh up points the nodes at a dead rendezvous port; after
 # the punch timeout both forward to the bench's rollback server on the host, as the relay. NODE_ENV (every node) and
 # NODE_ENV_N (node N only, exported) add docker -e options, e.g. NODE_ENV_4="-e Node__Rendezvous=<gateway>:9" leaves only
-# node 4 without a rendezvous.
+# node 4 without a rendezvous. NODE_IMAGE_N (node N only, exported) runs node N from another image instead of the one
+# `up` builds, e.g. NODE_IMAGE_1=ovs-rollback-node-released for a match that mixes two node versions; the container
+# keeps its name, so logs, kill and down work as before.
 #
 # Needs the bench's compose stack up (ovs-http-server local/compose/bench-compose.sh ps) and
 # ~/git/ovs-synthetic-client. The players join the stack's network (NETWORK, default ovs; run.sh) and the nodes share
@@ -124,14 +132,15 @@ case "${1:-}" in
     RDV="$GW:$RDV_PORT"; [ "${NO_RDV:-}" = 1 ] && RDV="$GW:9"
     for n in $PLAYERS; do
       own="NODE_ENV_$n"
+      image="NODE_IMAGE_$n"
       docker rm -f "$IMAGE-$n" >/dev/null 2>&1 || true
       mkdir -p "$LOGS/records/$n"
       docker run -d --name "$IMAGE-$n" --network "container:ovs-synthetic-$n" \
         -v "$LOGS/records/$n:/records" -e Node__InputRecordDirectory=/records \
         -e Server__BaseUrl="$NODE_SERVER" -e OVS_SERVER="$NODE_SERVER" \
         -e Node__Rendezvous="$RDV" -e Node__RelayFallback="${RELAY:-}" \
-        ${NODE_ENV:-} ${!own:-} "$IMAGE" "$GAME_PORT" >/dev/null
-      echo "node $n: in player $n's namespace, game port $GAME_PORT"
+        ${NODE_ENV:-} ${!own:-} "${!image:-$IMAGE}" "$GAME_PORT" >/dev/null
+      echo "node $n: in player $n's namespace, game port $GAME_PORT, image ${!image:-$IMAGE}"
     done
     ;;
   logs)
@@ -181,13 +190,39 @@ case "${1:-}" in
     in_netns "$b" "iptables $op OUTPUT -p udp -d $ipa -j DROP && iptables $op INPUT -p udp -s $ipa -j DROP"
     echo "$1 $a ($ipa) <-> $b ($ipb): UDP"
     ;;
+  deafen)
+    n=${2:?player number}
+    op=-I; [ "${3:-}" = off ] && op=-D
+    rules=""
+    for name in $(docker ps --format '{{.Names}}' --filter "name=^ovs-synthetic-"); do
+      other=${name#ovs-synthetic-}
+      [ "$other" = "$n" ] && continue
+      rules="$rules iptables $op INPUT -p udp -s $(address "$other") -j DROP &&"
+    done
+    [ -n "$rules" ] || { echo "deafen $n: no other player runs" >&2; exit 1; }
+    in_netns "$n" "$rules iptables -S INPUT"
+    echo "deafen $n${3:+ $3}: UDP in from every other player"
+    ;;
+  mute)
+    n=${2:?player number}
+    op=-I; [ "${3:-}" = off ] && op=-D
+    rules=""
+    for name in $(docker ps --format '{{.Names}}' --filter "name=^ovs-synthetic-"); do
+      other=${name#ovs-synthetic-}
+      [ "$other" = "$n" ] && continue
+      rules="$rules iptables $op OUTPUT -p udp -d $(address "$other") -j DROP &&"
+    done
+    [ -n "$rules" ] || { echo "mute $n: no other player runs" >&2; exit 1; }
+    in_netns "$n" "$rules iptables -S OUTPUT"
+    echo "mute $n${3:+ $3}: UDP out to every other player"
+    ;;
   kill)
     n=${2:?player number}
     docker kill "$IMAGE-$n" >/dev/null
     echo "node $n killed (player $n still runs)"
     ;;
   *)
-    sed -n '2,48p' "$0"
+    sed -n '2,56p' "$0"
     exit 1
     ;;
 esac

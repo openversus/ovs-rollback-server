@@ -361,6 +361,11 @@ namespace OVS.Rollback.Models
         [JsonPropertyName("key")]
         public string Key { get; set; } = String.Empty;
 
+        /// <summary>The match's rollback nodes called it off: the server voids it. Written only when true.</summary>
+        [JsonPropertyName("calledOff")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool CalledOff { get; set; }
+
         [JsonPropertyName("hostname")]
 
         public static readonly string Hostname = Utilities.Hostname;

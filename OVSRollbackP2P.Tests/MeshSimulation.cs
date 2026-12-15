@@ -69,6 +69,11 @@ internal sealed class MeshSimulation
         /// <summary>The frame its game left at (the session's own frontier then); 0 until it leaves.</summary>
         public uint LeftFrame;
         public bool Left;
+        /// <summary>
+        /// Its session reported CutOff, CalledOff or OutOfMatch: as the node does, its game is sent the Kick (it produces
+        /// nothing more and is told nothing more) and the session is told LocalLeft. What it held before stays compared.
+        /// </summary>
+        public bool LeftMatch;
 
         /// <summary>Every (slot, frame) word this node told its game: its own words and every accepted one.</summary>
         public readonly Dictionary<(int Slot, uint Frame), uint> Held = [];
@@ -163,22 +168,28 @@ internal sealed class MeshSimulation
     /// </summary>
     public Func<ushort, ushort, byte[], byte[]?>? Tamper { get; set; }
 
-    /// <summary>The node's game leaves: it produces nothing more and its session is told (LocalLeft); the session is still stepped.</summary>
-    public void Leave(ushort index)
+    /// <summary>
+    /// The node's game leaves: it produces nothing more and its session is told (LocalLeft); the session is still stepped.
+    /// <paramref name="playerQuit"/>: the player's own quit, as the node marks it (LocalLeft with the mark, then
+    /// SendStatusNow). <paramref name="gaveUp"/>: the node's give-up after a long hold, as the node marks it (LocalLeft
+    /// with the give-up mark).
+    /// </summary>
+    public void Leave(ushort index, bool playerQuit = false, bool gaveUp = false)
     {
         var node = ByIndex[index];
         Assert.True(node.IsPlayer && node.Session != null && !node.Stopped, $"seed {Seed}: node {index} cannot leave");
         node.StopAfterFrame = node.NextFrame - 1;
-        node.Session!.LocalLeft(Local(node));
+        node.Session!.LocalLeft(Local(node), playerQuit, gaveUp);
+        if (playerQuit) node.Session.SendStatusNow(Local(node));
         node.Left = true;
         node.LeftFrame = node.Session.Log.Frontier(index);
         Drain(node);
     }
 
     /// <summary>A leave, then the session stops being stepped one second later (the node exits).</summary>
-    public void Exit(ushort index)
+    public void Exit(ushort index, bool playerQuit = false, bool gaveUp = false)
     {
-        Leave(index);
+        Leave(index, playerQuit, gaveUp);
         ByIndex[index].StopAt = Now + 1_000_000;
     }
 
@@ -245,6 +256,9 @@ internal sealed class MeshSimulation
         node.Session?.LocalGame(true, ready, -1);
     }
 
+    /// <summary>The node's game reports the end of the match with this winning team (its session is told, as the node does).</summary>
+    public void ReportEnd(ushort index, int winningTeam) => ByIndex[index].Session!.LocalGame(true, true, winningTeam);
+
     /// <summary>Sets the lag the node reports from now on (see SimNode.Lag).</summary>
     public void SetLag(ushort index, int frames, bool followsClock = true)
     {
@@ -306,6 +320,7 @@ internal sealed class MeshSimulation
             node.Session.LocalLag(node.ReportedLag);
             node.Session.Tick(Local(node));
             Drain(node);
+            LeaveMatchIfOver(node);
         }
         foreach (var node in Nodes) Collect(node);
     }
@@ -347,6 +362,19 @@ internal sealed class MeshSimulation
             node.Session.OnDatagram(item.From, item.Data, Local(node));
             Drain(node);
         }
+    }
+
+    private void LeaveMatchIfOver(SimNode node)
+    {
+        var session = node.Session!;
+        if (node.LeftMatch || !(session.CutOff || session.CalledOff || session.OutOfMatch)) return;
+        node.LeftMatch = true;
+        node.StopAfterFrame = node.NextFrame - 1;
+        if (!node.IsPlayer || node.Left) return;
+        session.LocalLeft(Local(node));
+        node.Left = true;
+        node.LeftFrame = session.Log.Frontier(node.Index);
+        Drain(node);
     }
 
     private void Drain(SimNode node)
@@ -423,6 +451,11 @@ internal sealed class MeshSimulation
     private void Collect(SimNode node)
     {
         if (node.Session == null || node.Stopped) return;
+        if (node.LeftMatch)
+        {
+            while (node.Session.TryDequeueAccepted(out _, out _, out _)) { }
+            return;
+        }
         while (node.Session.TryDequeueAccepted(out var slot, out var start, out var words))
         {
             if (node.IsPlayer && slot == node.Index)
@@ -442,7 +475,8 @@ internal sealed class MeshSimulation
     }
 
     /// <summary>
-    /// Over every node but the killed ones and those named out of the match: every (slot, frame) two nodes hold has one word; every session's log saw no conflicting word; every frame was
+    /// Over every node but the killed ones and those named out of the match (a node whose session left the match is
+    /// compared on what it held up to that point, see SimNode.LeftMatch): every (slot, frame) two nodes hold has one word; every session's log saw no conflicting word; every frame was
     /// handed on once and in order; and at least 100 frames of every player slot are held by two nodes or more (a run
     /// that shares nothing proves nothing).
     /// </summary>
