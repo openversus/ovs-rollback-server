@@ -223,16 +223,21 @@ namespace OVS.Rollback.Utils
             }
         }
 
-        protected internal async Task SendEndMatchAsync(string matchId, string key)
+        /// <summary>
+        /// The end-of-match body: {matchId, key}, and calledOff true only when <paramref name="calledOff"/> (a match the
+        /// rollback nodes called off, which the server voids).
+        /// </summary>
+        internal static object EndMatchBody(string matchId, string key, bool calledOff) => calledOff
+            ? new EndMatchPayload { MatchId = matchId, Key = key, CalledOff = true }
+            : new RegisterPayload { MatchId = matchId, Key = key };
+
+        protected internal async Task SendEndMatchAsync(string matchId, string key, bool calledOff = false)
         {
             try
             {
                 await PostJsonAsync(
                     url: EndMatchURL,
-                    data: new RegisterPayload {
-                        MatchId = matchId,
-                        Key = key
-                    },
+                    data: EndMatchBody(matchId, key, calledOff),
                     returnBody: false);
 
                 Log.MatchEnded(_logger, matchId, EndMatchURL);

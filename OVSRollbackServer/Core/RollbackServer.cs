@@ -290,17 +290,24 @@ namespace OVS.Rollback.Core
         /// Gives up a mesh match: the local game is sent a Kick (the match is over for it) and marked disconnected, so
         /// the tick sends it nothing more and the all-disconnected cleanup ends the match (MeshLocalGone). The caller
         /// must stop delivering the game's datagrams first: an Input marks the player connected again.
+        /// Returns the Kick datagram as it was sent (rebuilt from the sequence it was sent with), so the caller can send it
+        /// again to a game that did not read it; null when no Kick was sent.
         /// </summary>
-        public void AbandonMesh(string matchId)
+        public byte[]? AbandonMesh(string matchId)
         {
-            if (!_matches.TryGetValue(matchId, out var match) || match.Mesh is not { } mesh) return;
-            if (FindMeshLocal(match, mesh) is not { } local) return;
+            if (!_matches.TryGetValue(matchId, out var match) || match.Mesh is not { } mesh) return null;
+            if (FindMeshLocal(match, mesh) is not { } local) return null;
             uint clientFrame;
             lock (local.Lock) clientFrame = local.LastClientFrame;
             // Sent before the player is marked: SendServerMessage sends nothing to a disconnected player.
-            SendServerMessage(match, local, ServerMessageType.Kick, new KickPayload { Reason = MeshAbandonKickReason, Param1 = clientFrame });
+            var kick = new KickPayload { Reason = MeshAbandonKickReason, Param1 = clientFrame };
+            uint sequence = SendServerMessage(match, local, ServerMessageType.Kick, kick);
             lock (local.Lock) local.Disconnected = true;
             _logger.LogWarning("Mesh match {MatchId}: given up; the local game was sent a Kick at its frame {Frame}", matchId, clientFrame);
+            if (sequence == 0) return null;
+            // The same bytes SendServerMessage built: the Kick payload's size does not depend on the slot count.
+            var header = new ServerHeader { Type = ServerMessageType.Kick, Sequence = sequence };
+            return CompressionHelper.Compress(MessageSerializer.SerializeServerMessage(header, kick, match.TeamSlotCount));
         }
 
         private static PlayerInfo? FindMeshLocal(MatchState match, MeshMatchState mesh)

@@ -180,6 +180,27 @@ namespace OVS.Rollback.Node
         /// <summary>The engine raises its mesh events on its receive and tick threads; MeshSession is single-threaded.</summary>
         private readonly System.Collections.Concurrent.ConcurrentQueue<MeshEngineEvent> _meshEvents = new();
 
+        /// <summary>
+        /// A game this node sent a mesh Kick (AbandonMesh): kept outside the session, which (with the engine's match) may
+        /// end while the game, frozen when the Kick came, still plays on. Its Input and MatchResult are answered with the
+        /// same Kick again (MeshNodeRules.ResendKick) until it sends Disconnecting, a NewConnection for another match
+        /// comes, or the re-send window passes.
+        /// </summary>
+        private sealed class KickedGame(string matchId, IPEndPoint endPoint, byte[] kick, TimeSpan firstKick)
+        {
+            public readonly string MatchId = matchId;
+            public readonly IPEndPoint EndPoint = endPoint;
+            /// <summary>The Kick datagram as the engine sent it.</summary>
+            public readonly byte[] Kick = kick;
+            public readonly TimeSpan FirstKick = firstKick;
+            /// <summary>The last send: the first Kick, then each re-send.</summary>
+            public TimeSpan LastSend = firstKick;
+            public int Resends;
+        }
+
+        /// <summary>The game last kicked, while its Kick may still be sent again; null otherwise.</summary>
+        private KickedGame? _kicked;
+
         public Node(ILogger logger, ServerConfiguration config, ushort port)
         {
             _log = logger;
@@ -372,11 +393,16 @@ namespace OVS.Rollback.Node
                     _log.LogWarning("Unparseable NewConnection ({Bytes} bytes) from the game at {From}", length, from);
                     return;
                 }
+                if (_kicked is { } old && old.MatchId != nc.MatchData.MatchId)
+                    StopKickResend(old, "a new match");
                 if (_session is null || _session.MatchId != nc.MatchData.MatchId)
                 {
                     StartSession(nc, from, now);
                 }
             }
+
+            // A kicked game still playing is told again, with or without a session.
+            AnswerKickedGame(type, from, now);
 
             var s = _session;
             if (s is null) return;
@@ -614,6 +640,9 @@ namespace OVS.Rollback.Node
                 _stopReason = $"nothing from the parent process for {ParentTimeout.TotalSeconds:F0} s; the game is gone";
                 return;
             }
+
+            if (_kicked is { } kicked && MeshNodeRules.KickResendExpired(MicrosOf(now - kicked.FirstKick)))
+                StopKickResend(kicked, $"{MeshNodeRules.KickResendWindowMicros / 1_000_000} s since the first Kick");
 
             var s = _session;
             DrainMeshEvents(s, now);
@@ -1293,10 +1322,16 @@ namespace OVS.Rollback.Node
                     mesh.MatchOverAtCutOff, mesh.OutOfMatch, s.MeshEndPosted))
             {
                 s.MeshEndPosted = true;
-                // What the engine posts at the end of a match it hosts (RollbackServer's SendEndMatchAsync call).
-                _log.LogInformation("Match {Match}: telling the server the match ended", id);
-                _ = Singletons.SharedHTTPHelper.SendEndMatchAsync(id, s.Key);
+                // What the engine posts at the end of a match it hosts (RollbackServer's SendEndMatchAsync call); a match
+                // called off (or over for everyone at this node's cut-off) says so, and the server voids it.
+                bool calledOff = MeshNodeRules.EndIsCallOff(mesh.CalledOff, mesh.CutOff, mesh.MatchOverAtCutOff, mesh.EveryPlayerReportedTheEnd);
+                _log.LogInformation("Match {Match}: telling the server the match ended{CalledOff}", id, calledOff ? " (called off)" : "");
+                _ = Singletons.SharedHTTPHelper.SendEndMatchAsync(id, s.Key, calledOff);
             }
+
+            // This player's own game froze while another gave up waiting on it: told before this turn's kick, so notice 10
+            // (not a call-off's or a cut-off's notice) explains its end, whatever this node's role.
+            OwnFreezeNotice(s, mesh);
 
             // Cut off, called off, out of the match: whether the game is kicked is decided once, at the first of them; each
             // is acted on once. A match that ended for everyone is left to its game (no Kick, still answered).
@@ -1375,7 +1410,7 @@ namespace OVS.Rollback.Node
                         }
                     }
                     // The game is told the match is over, and the engine stops serving it (its cleanup follows).
-                    _engine.AbandonMesh(id);
+                    KickSent(s, _engine.AbandonMesh(id), now);
                     // Leave, so the coordinator (if it is still there) can fix this slot.
                     LeaveMesh(s, now, "held too long", gaveUp: true);
                 }
@@ -1406,10 +1441,54 @@ namespace OVS.Rollback.Node
             if (!s.MeshStopServing)
             {
                 s.MeshStopServing = true;
-                _engine.AbandonMesh(s.MatchId);
+                KickSent(s, _engine.AbandonMesh(s.MatchId), now);
             }
             if (leaveWhy is not null) LeaveMesh(s, now, leaveWhy);
         }
+
+        /// <summary>Keeps what is needed to send the game its Kick again (null: no Kick was sent, nothing to keep).</summary>
+        private void KickSent(Session s, byte[]? kick, TimeSpan now)
+        {
+            if (kick is null || s.GameEndPoint is not { } game) return;
+            _kicked = new KickedGame(s.MatchId, game, kick, now);
+        }
+
+        /// <summary>
+        /// A datagram from the game: if it is the kicked game, a Disconnecting ends the re-sending (it read the Kick, or
+        /// left), and play traffic is answered with the Kick again when MeshNodeRules.ResendKick says so.
+        /// </summary>
+        private void AnswerKickedGame(ClientMessageType type, IPEndPoint from, TimeSpan now)
+        {
+            if (_kicked is not { } k || !from.Equals(k.EndPoint)) return;
+            if (type == ClientMessageType.Disconnecting)
+            {
+                StopKickResend(k, "the game left");
+                return;
+            }
+            if (!MeshNodeRules.ResendKick((byte)type, MicrosOf(now - k.LastSend), MicrosOf(now - k.FirstKick), disconnectingSeen: false))
+                return;
+            Send(k.Kick, k.Kick.Length, k.EndPoint);
+            k.LastSend = now;
+            k.Resends++;
+            if (k.Resends == 1)
+                _log.LogInformation("Match {Match}: the game is still playing after its Kick; telling it again ({Seconds:F1} s after the Kick)",
+                    k.MatchId, (now - k.FirstKick).TotalSeconds);
+            else
+                _log.LogDebug("Match {Match}: Kick sent again ({Count}, {Seconds:F1} s after the first)", k.MatchId, k.Resends, (now - k.FirstKick).TotalSeconds);
+        }
+
+        /// <summary>Ends the re-sending of a Kick; the stop is logged at Information only when a Kick was sent again.</summary>
+        private void StopKickResend(KickedGame k, string why)
+        {
+            _kicked = null;
+            if (k.Resends > 0)
+                _log.LogInformation("Match {Match}: no longer telling the game its Kick ({Why}); sent again {Count} times, the last {Seconds:F1} s after the first",
+                    k.MatchId, why, k.Resends, (k.LastSend - k.FirstKick).TotalSeconds);
+            else
+                _log.LogDebug("Match {Match}: no longer watching the kicked game ({Why}); its Kick was not sent again", k.MatchId, why);
+        }
+
+        private static long MicrosOf(TimeSpan span) => span.Ticks / (TimeSpan.TicksPerMillisecond / 1000);
 
         private void FlushMesh(Session s, MeshSession mesh)
         {
@@ -1543,6 +1622,29 @@ namespace OVS.Rollback.Node
         };
 
         /// <summary>
+        /// Notice 10, once per match: another player left having given up waiting (decided now or on an earlier turn) while
+        /// this node's own game has sent nothing for the hold's 2 s, so the others waited on this game. Run before the kick
+        /// block, with the game's state as it stands before this turn's kick, so it is the notice sent in either role; it
+        /// explains this player's end, and a cut-off, call-off or give-up after it says nothing more.
+        /// </summary>
+        private void OwnFreezeNotice(Session s, MeshSession mesh)
+        {
+            if (!IsPlayerNode(s.MyIndex)) return;
+            bool localGone = s.MeshLeft || s.MeshStopServing || s.MeshKick == true;
+            bool sawGiveUpLeaver = false;
+            foreach (ushort p in OtherPlayers(s))
+            {
+                var facts = mesh.Facts(p);
+                sawGiveUpLeaver |= (facts.Fixed || facts.GameLeft || facts.SteppedDown) && MeshNoticeRules.IsGiveUpLeave(facts);
+            }
+            if (!MeshNoticeRules.IsOwnFreeze(sawGiveUpLeaver, MicrosSinceLastPlay(s), localGone, mesh.LocalReportedEnd, s.NoticeOwnFreezeTold))
+                return;
+            s.NoticeOwnFreezeTold = true;
+            s.NoticeOwnEndExplained = true;
+            SendNotice(s, MatchNotices.GameFroze());
+        }
+
+        /// <summary>
         /// The notices about other players and about a hold, once a turn (after the kicks and the give-up, so a game gone
         /// this turn hears nothing more): one per other player per match, one per hold.
         /// </summary>
@@ -1551,14 +1653,12 @@ namespace OVS.Rollback.Node
             if (!IsPlayerNode(s.MyIndex)) return;
             bool localGone = s.MeshLeft || s.MeshStopServing || s.MeshKick == true;
             long nowMicros = NowMicros();
-            bool anyFrozen = false, sawGiveUpLeaver = false;
+            bool anyFrozen = false;
             foreach (ushort p in OtherPlayers(s))
             {
                 var facts = mesh.Facts(p);
                 anyFrozen |= facts.Frozen;
                 bool outOfMatch = facts.Fixed || facts.GameLeft || facts.SteppedDown;
-                // Read before the announced skip: a give-up leaver decided on an earlier turn still counts for notice 10.
-                sawGiveUpLeaver |= outOfMatch && MeshNoticeRules.IsGiveUpLeave(facts);
                 if (s.NoticeAnnounced.Contains(p) || !outOfMatch) continue;
                 if (!s.NoticeOutSince.TryGetValue(p, out long since)) s.NoticeOutSince[p] = since = nowMicros;
                 var kind = MeshNoticeRules.ForOtherPlayer(facts, mesh.LocalReportedEnd, localGone, nowMicros - since);
@@ -1571,16 +1671,6 @@ namespace OVS.Rollback.Node
                 s.NoticeAnnounced.Add(p);
                 string? name = NoticeNames(s, [p]) is { Count: > 0 } named ? named[0] : null;
                 SendNotice(s, kind == MatchNoticeKind.Left ? MatchNotices.Left(name) : MatchNotices.LostConnection(name));
-            }
-
-            // Another player gave up waiting while this node's own game has sent nothing for the hold's 2 s: the others
-            // waited on this game. Told once per match, never once this game is gone or reported an end.
-            if (MeshNoticeRules.IsOwnFreeze(sawGiveUpLeaver, MicrosSinceLastPlay(s), localGone, mesh.LocalReportedEnd, s.NoticeOwnFreezeTold))
-            {
-                s.NoticeOwnFreezeTold = true;
-                // Notice 10 explains how this player's match ended: a later cut-off, call-off or give-up here says nothing more.
-                s.NoticeOwnEndExplained = true;
-                SendNotice(s, MatchNotices.GameFroze());
             }
 
             // A hold that keeps going; never once this game reported the end of the match (it lingers, and a hold then is

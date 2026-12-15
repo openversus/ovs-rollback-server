@@ -438,9 +438,9 @@ namespace OVS.Rollback.P2P
         public bool MatchOverAtCutOff { get; private set; }
 
         /// <summary>
-        /// Latched when this node, coordinating, finds at a vanish decision (or inside a freeze round) that the players
-        /// in contact and those who left cleanly no longer make the minimum (it then publishes a beacon whose mode says
-        /// so), or when the beacon it follows says so. From then the coordinator decides nothing more.
+        /// Latched when this node, coordinating, finds at a vanish decision (or inside a freeze round, or when a give-up
+        /// leave is settled) that the players in contact and those who left cleanly no longer make the minimum (it then
+        /// publishes a beacon whose mode says so), or when the beacon it follows says so. From then the coordinator decides nothing more.
         /// </summary>
         public bool CalledOff { get; private set; }
 
@@ -711,8 +711,8 @@ namespace OVS.Rollback.P2P
         /// and MeshLeave goes to every open path five times 200 ms apart. The session lives on (it still carries,
         /// acks and forwards). <paramref name="playerQuit"/>: the player chose to leave; my record then also says
         /// PlayerQuit (read by the other nodes' notices only, never by a decision). <paramref name="gaveUp"/>: the node
-        /// abandoned its game after a hold that went on too long; my record then also says GaveUp (the same: notices
-        /// only). The quit mark wins if both are passed. The first leave decides.
+        /// abandoned its game after a hold that went on too long; my record then also says GaveUp (read by the notices,
+        /// and by the minimum: a giver is a lost player, see GaveUpLeaver). The quit mark wins if both are passed. The first leave decides.
         /// </summary>
         public void LocalLeft(long nowMicros, bool playerQuit = false, bool gaveUp = false)
         {
@@ -1111,7 +1111,8 @@ namespace OVS.Rollback.P2P
                 SettleLeaves();
                 if (Started)
                 {
-                    DetectVanished(nowMicros);
+                    CheckMinimumAfterGiveUps();
+                    if (!CutOff && !CalledOff) DetectVanished(nowMicros);
                     if (!CutOff && !CalledOff) RunFreezeRounds(nowMicros);
                     if (!CutOff && !CalledOff) FollowTheSlowest(nowMicros);
                 }
@@ -1175,7 +1176,8 @@ namespace OVS.Rollback.P2P
         /// <summary>
         /// The players who left cleanly: a record that says its game left and not that it stepped down, or a slot fixed at
         /// the frame its leave named; never a slot fixed by a round that dropped a playing player, nor a node whose record
-        /// says it stepped down (cut off, out of the match). This node counts when its own game left that way.
+        /// says it stepped down (cut off, out of the match), nor a player whose leave carries the give-up mark
+        /// (GaveUpLeaver). This node counts when its own game left that way.
         /// </summary>
         private int CleanLeavers()
         {
@@ -1198,10 +1200,47 @@ namespace OVS.Rollback.P2P
                 {
                     left = steppedDown = false;
                 }
-                if (steppedDown) continue;
+                if (steppedDown || GaveUpLeaver(p)) continue;
                 if (left || (_fixedByLeave & (1 << p)) != 0) count++;
             }
             return count;
+        }
+
+        /// <summary>
+        /// A player whose leave carries the give-up mark (its node gave up
+        /// on a game held too long) is a lost player for the minimum, never one who left cleanly. Myself from my own leave;
+        /// another player from the newest record held of it. A quit or an unmarked leave is not one.
+        /// </summary>
+        private bool GaveUpLeaver(ushort p)
+        {
+            if (p == _o.MyIndex) return _left && _gaveUp;
+            return _table.TryGetValue(p, out var record)
+                   && (record.State & (MeshState.GameLeft | MeshState.GaveUp)) == (MeshState.GameLeft | MeshState.GaveUp);
+        }
+
+        /// <summary>A bit per slot whose settled give-up leave the minimum has been checked for (by this coordinator).</summary>
+        private byte _giveUpsChecked;
+
+        /// <summary>
+        /// Coordinator, after the start: when a give-up leave is settled (the giver's slot fixed and the give-up mark
+        /// held, in either order), the minimum is checked as at a vanish decision: a group of at least 2 that, with the
+        /// players who left cleanly, makes the minimum plays on; anything less calls the match off for everyone still
+        /// playing. Never cut off here: nobody is out of contact, the players are gone because they left.
+        /// </summary>
+        private void CheckMinimumAfterGiveUps()
+        {
+            bool due = false;
+            foreach (var p in _o.Players)
+            {
+                byte bit = (byte)(1 << p);
+                if ((_giveUpsChecked & bit) != 0 || !_log.IsFixed(p) || !GaveUpLeaver(p)) continue;
+                _giveUpsChecked |= bit;
+                due = true;
+            }
+            if (!due) return;
+            int group = Group;
+            if (group >= 2 && group + CleanLeavers() >= Needed) return;
+            CalledOff = true;
         }
 
         /// <summary>The minimum: MinPlayers, and more than half of the players the match started with.</summary>
