@@ -67,10 +67,17 @@ namespace OVS.Rollback.P2P
         /// <summary>P2PProtocol's limit of runs in one MeshInputs datagram.</summary>
         private const int MaxRunsPerDatagram = 8;
         /// <summary>
-        /// A vanish is decided only once no other playing player is within this of the limit (two status intervals):
-        /// silences that began together on a node whose inbound died end up to a heartbeat or a status interval apart.
+        /// A vanish is decided only once no other playing player is within the settling window of the limit (two status
+        /// intervals): silences that began together on a node whose inbound died end up to a heartbeat or a status
+        /// interval apart. The window is this, or half the vanish limit when that is shorter (see SettleMicros).
         /// </summary>
-        private const long SettleMicros = 500_000;
+        private const long MaxSettleMicros = 500_000;
+
+        /// <summary>
+        /// The settling window: MaxSettleMicros, never more than half the vanish limit, so a healthy player heard within
+        /// the last half of the limit is never doubtful however short the limit.
+        /// </summary>
+        private long SettleMicros => Math.Min(MaxSettleMicros, _o.VanishMicros / 2);
 
         /// <summary>
         /// The clock follows the slowest sustainable pace: when every live player's game is more than this many frames
@@ -631,7 +638,8 @@ namespace OVS.Rollback.P2P
         /// dropped (a leaver that went silent first is settled by the vanish rule, below its frame), and so is one naming
         /// a frame below what I already hold, which no fix can honor without contradicting a frame handed on. One still
         /// unsettled VanishMicros after I first saw it (its frames never arrive, though its node may still be sending)
-        /// is settled by a freeze round for its slot; nobody playing is dropped, so the minimum is not checked.
+        /// is settled by a freeze round for its slot; nobody playing is dropped, so the round does not check the minimum.
+        /// Once the slot is fixed, a lost player's leave (LostLeaver) has the minimum checked, see CheckMinimumAfterLostLeaves.
         /// </summary>
         private void SettleLeaves()
         {
@@ -1111,7 +1119,7 @@ namespace OVS.Rollback.P2P
                 SettleLeaves();
                 if (Started)
                 {
-                    CheckMinimumAfterGiveUps();
+                    CheckMinimumAfterLostLeaves();
                     if (!CutOff && !CalledOff) DetectVanished(nowMicros);
                     if (!CutOff && !CalledOff) RunFreezeRounds(nowMicros);
                     if (!CutOff && !CalledOff) FollowTheSlowest(nowMicros);
@@ -1124,7 +1132,7 @@ namespace OVS.Rollback.P2P
         /// <summary>
         /// A vanish decision is due when a playing player has been out of contact (InContact) for the vanish limit. While
         /// another playing player has been silent for more than the limit less SettleMicros, nothing is decided: it is heard
-        /// again or reaches the limit within that half second. Then, with every silent playing player set aside as one,
+        /// again or reaches the limit within that window. Then, with every silent playing player set aside as one,
         /// the minimum (HoldsMinimum) decides: a round freezes all of them, or the match is called off, or this node is
         /// cut off. A silent player that is not playing (its record says its game left) is frozen as before: nobody
         /// playing is dropped, so the minimum is not checked for it.
@@ -1177,7 +1185,9 @@ namespace OVS.Rollback.P2P
         /// The players who left cleanly: a record that says its game left and not that it stepped down, or a slot fixed at
         /// the frame its leave named; never a slot fixed by a round that dropped a playing player, nor a node whose record
         /// says it stepped down (cut off, out of the match), nor a player whose leave carries the give-up mark
-        /// (GaveUpLeaver). This node counts when its own game left that way.
+        /// (GaveUpLeaver). A player whose record carries the quit mark is one even when the record also says it stepped
+        /// down: the quit came first (the first leave decides the mark), and a quit counts whatever its node does after.
+        /// This node counts when its own game left that way.
         /// </summary>
         private int CleanLeavers()
         {
@@ -1194,7 +1204,7 @@ namespace OVS.Rollback.P2P
                 else if (_table.TryGetValue(p, out var record))
                 {
                     left = (record.State & MeshState.GameLeft) != 0;
-                    steppedDown = (record.State & MeshState.SteppedDown) != 0;
+                    steppedDown = (record.State & MeshState.SteppedDown) != 0 && !QuitLeaver(p);
                 }
                 else
                 {
@@ -1218,23 +1228,42 @@ namespace OVS.Rollback.P2P
                    && (record.State & (MeshState.GameLeft | MeshState.GaveUp)) == (MeshState.GameLeft | MeshState.GaveUp);
         }
 
-        /// <summary>A bit per slot whose settled give-up leave the minimum has been checked for (by this coordinator).</summary>
-        private byte _giveUpsChecked;
+        /// <summary>
+        /// A player lost by its own leave: its leave carries the give-up mark (GaveUpLeaver), or another player whose
+        /// record says it stepped down (cut off or out of the match: it kicked its own game and left while the others
+        /// still heard it, so it never vanished for them) and does not carry the quit mark (QuitLeaver: its player quit
+        /// before its node stepped down, and a quit counts toward the minimum whatever its node does after).
+        /// </summary>
+        private bool LostLeaver(ushort p) =>
+            GaveUpLeaver(p)
+            || (p != _o.MyIndex && _table.TryGetValue(p, out var record) && (record.State & MeshState.SteppedDown) != 0
+                && !QuitLeaver(p));
 
         /// <summary>
-        /// Coordinator, after the start: when a give-up leave is settled (the giver's slot fixed and the give-up mark
-        /// held, in either order), the minimum is checked as at a vanish decision: a group of at least 2 that, with the
-        /// players who left cleanly, makes the minimum plays on; anything less calls the match off for everyone still
+        /// Another player whose newest record held carries the quit mark (its game left because its player quit). The
+        /// first leave decides the mark, so with SteppedDown it is always a quit followed by a step-down, never a cut-off.
+        /// </summary>
+        private bool QuitLeaver(ushort p) =>
+            p != _o.MyIndex && _table.TryGetValue(p, out var record)
+            && (record.State & (MeshState.GameLeft | MeshState.PlayerQuit)) == (MeshState.GameLeft | MeshState.PlayerQuit);
+
+        /// <summary>A bit per slot whose settled lost leave the minimum has been checked for (by this coordinator).</summary>
+        private byte _lostLeavesChecked;
+
+        /// <summary>
+        /// Coordinator, after the start: when the leave of a lost player (LostLeaver) is settled (its slot fixed and the
+        /// mark held, in either order), the minimum is checked as at a vanish decision: a group of at least 2 that, with
+        /// the players who left cleanly, makes the minimum plays on; anything less calls the match off for everyone still
         /// playing. Never cut off here: nobody is out of contact, the players are gone because they left.
         /// </summary>
-        private void CheckMinimumAfterGiveUps()
+        private void CheckMinimumAfterLostLeaves()
         {
             bool due = false;
             foreach (var p in _o.Players)
             {
                 byte bit = (byte)(1 << p);
-                if ((_giveUpsChecked & bit) != 0 || !_log.IsFixed(p) || !GaveUpLeaver(p)) continue;
-                _giveUpsChecked |= bit;
+                if ((_lostLeavesChecked & bit) != 0 || !_log.IsFixed(p) || !LostLeaver(p)) continue;
+                _lostLeavesChecked |= bit;
                 due = true;
             }
             if (!due) return;
@@ -1428,7 +1457,7 @@ namespace OVS.Rollback.P2P
                 {
                     // Frozen in turn only while the rule still holds without them; otherwise called off or cut off.
                     if (!HoldsMinimum(toFreeze)) return;
-                    foreach (var p in toFreeze) FreezeSlot(p, nowMicros, vanish: true);
+                    foreach (var p in toFreeze) FreezeSlot(p, nowMicros, vanish: Playing(p));
                 }
 
                 if (_log.AcceptFrozenUpTo(slot, target, out var start, out var words))
@@ -1453,7 +1482,7 @@ namespace OVS.Rollback.P2P
                 {
                     var ahead = reports.Where(r => r.Frontier > held).Select(r => r.Node).ToList();
                     if (!HoldsMinimum(ahead)) return;
-                    foreach (var node in ahead) FreezeSlot(node, nowMicros, vanish: true);
+                    foreach (var node in ahead) FreezeSlot(node, nowMicros, vanish: Playing(node));
                     _waitingForFrames[slot] = long.MinValue;
                 }
             }

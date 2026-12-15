@@ -578,12 +578,14 @@ namespace OVS.Rollback.Node
                     // The mod: the player is closing the game. Accepted exactly as Parent is; anything else is noise.
                     if (_parentToken is { } quitToken && IPAddress.IsLoopback(from.Address) && P2PProtocol.DecodeParentQuit(data) is { } quit && quit.Token == quitToken)
                     {
-                        if (s is not null && s.Role == Role.Mesh && s.Mesh is { } quitMesh && !s.MeshLeft
-                            && MeshNoticeRules.IsPlayerQuit(gameStillServed: !s.MeshStopServing, kicked: s.MeshKick == true, quitMesh.LocalReportedEnd,
-                                reason: 0, failedBefore: s.GameFailedDisconnecting, MicrosSinceLastPlay(s)))
+                        if (s is not null && s.Role == Role.Mesh && s.Mesh is { } quitMesh && !s.MeshLeft)
                         {
-                            LeaveMesh(s, now, "the player is closing the game", playerQuit: true);
-                            // The marked record and the leave out before the answer: on Windows the node dies with the game.
+                            // Always a leave (a clean one for the others, not a vanish); the quit mark only when the game
+                            // was still playing (MeshNoticeRules.IsPlayerQuit), not for a frozen game or one that reported the end.
+                            LeaveMesh(s, now, "the player is closing the game",
+                                playerQuit: MeshNoticeRules.IsPlayerQuit(gameStillServed: !s.MeshStopServing, kicked: s.MeshKick == true,
+                                    quitMesh.LocalReportedEnd, reason: 0, failedBefore: s.GameFailedDisconnecting, MicrosSinceLastPlay(s)));
+                            // The record and the leave out before the answer: on Windows the node dies with the game.
                             quitMesh.SendStatusNow(NowMicros());
                             FlushMesh(s, quitMesh);
                         }

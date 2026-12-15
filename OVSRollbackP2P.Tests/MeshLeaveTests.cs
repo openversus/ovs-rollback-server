@@ -103,6 +103,46 @@ public class MeshLeaveTests
         sim.AssertAgreement(3);
     }
 
+    /// <summary>
+    /// Five players 0..4 (minimum 3). Node 4 dies; while its freeze round runs, node 3 leaves cleanly, but its last frames
+    /// never arrive and it never sees a beacon, so it never reports slot 4 frozen: the round freezes slot 3 in turn before
+    /// its leave settles. It is still a clean leaver: when node 2 then gives up, the two left plus node 3 make the minimum.
+    /// </summary>
+    [Fact]
+    public void A_clean_leaver_frozen_in_a_vanish_round_still_counts_as_a_clean_leaver()
+    {
+        ushort[] five = [0, 1, 2, 3, 4];
+        var sim = new MeshSimulation(1, players: five, teamSlots: 5);
+        sim.RunUntil(() => sim.AllStarted, 4 * S, "the start");
+        sim.Run(3 * S);
+        uint cut = sim.Session(3).Log.Frontier(3);
+        // From here every frame of slot 3 past the cut is lost on every route, and node 3 hears no beacon.
+        sim.Tamper = (_, to, datagram) =>
+            to == 3 && P2PProtocol.KindOf(datagram) == P2PMessageKind.MeshBeacon ? null : TrimSlot(datagram, 3, cut);
+        sim.Kill(4);
+        sim.RunUntil(() => (sim.Session(0).FreezeMask & (1 << 4)) != 0, 2 * Vanish, "slot 4 frozen by node 0");
+        sim.Run(100 * Ms);
+        sim.Leave(3);
+        Assert.True(sim.ByIndex[3].LeftFrame > cut, $"left at {sim.ByIndex[3].LeftFrame}, cut at {cut}");
+
+        sim.RunUntil(() => FixedOn(sim, [0, 1, 2], 3) && FixedOn(sim, [0, 1, 2], 4), 2 * Vanish, "slots 3 and 4 fixed on 0, 1 and 2");
+        Assert.True((sim.Session(0).EverFrozenMask & (1 << 3)) != 0, "slot 3 was settled by its leave, not frozen: this is not the case under test");
+        Assert.True(sim.Session(0).InContact(3), "node 3 had gone silent: this is not the case under test");
+        foreach (ushort i in new ushort[] { 0, 1, 2 })
+            Assert.False(sim.Session(i).CalledOff, $"node {i} called the match off");
+
+        sim.Leave(2, gaveUp: true);
+        sim.RunUntil(() => FixedOn(sim, [0, 1], 2), 2 * Vanish, "slot 2 fixed on 0 and 1");
+        sim.Run(Vanish + 1 * S);
+        foreach (ushort i in new ushort[] { 0, 1 })
+        {
+            Assert.False(sim.Session(i).CalledOff, $"node {i} called the match off");
+            Assert.False(sim.Session(i).CutOff, $"node {i} is cut off");
+            Assert.False(sim.Session(i).OutOfMatch, $"node {i} is out of the match");
+        }
+        sim.AssertAgreement(3);
+    }
+
     [Fact]
     public void A_vanish_fix_is_marked_frozen_on_every_node()
     {
